@@ -1,0 +1,336 @@
+import 'package:flutter/material.dart';
+import 'package:webview_flutter/webview_flutter.dart';
+
+import '../core/constants.dart';
+import '../models/user_session.dart';
+import '../services/auth_service.dart';
+import '../services/webplugin_bridge.dart';
+import 'scanner_tab.dart';
+
+/// Embeddable portal widget used both for the direct "Official Record (Hive Store -> Image 3)"
+/// bottom navigation tab and for pushed WebPlugIn/confirmation pages.
+class WebPlugInPortalView extends StatefulWidget {
+  const WebPlugInPortalView({
+    super.key,
+    required this.session,
+    this.initialUrl,
+    this.autoOpenQrRecord = false,
+    this.onTitleChanged,
+    this.onRequestExit,
+  });
+
+  final UserSession session;
+  final String? initialUrl;
+  final bool autoOpenQrRecord;
+  final ValueChanged<String>? onTitleChanged;
+  final VoidCallback? onRequestExit;
+
+  @override
+  State<WebPlugInPortalView> createState() => _WebPlugInPortalViewState();
+}
+
+class _WebPlugInPortalViewState extends State<WebPlugInPortalView> {
+  late final WebViewController _controller;
+  late WebPluginBridge _bridge;
+
+  int _progress = 0;
+  bool _loadingUrl = true;
+  bool _canGoBack = false;
+  bool _autoClickedQrRecord = false;
+  String? _resolvedHomeUrl;
+  String? _errorMsg;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = WebViewController()
+      ..setJavaScriptMode(JavaScriptMode.unrestricted);
+    _initPortal();
+  }
+
+  Future<String> _resolveTargetUrl() async {
+    if (widget.initialUrl != null && widget.initialUrl!.trim().isNotEmpty) {
+      return widget.initialUrl!.trim();
+    }
+
+    var currentSession =
+        AuthService.instance.currentSession ?? widget.session;
+    var hiveStoreUrl = currentSession.getConfigValue('HiveStoreURL')?.trim() ?? '';
+
+    if (hiveStoreUrl.isEmpty) {
+      try {
+        currentSession = await AuthService.instance.fetchAndPersistUserProfile(
+          sessionId: currentSession.sessionId,
+          fallbackEmail: currentSession.email,
+        );
+        hiveStoreUrl = currentSession.getConfigValue('HiveStoreURL')?.trim() ?? '';
+      } catch (_) {
+        // Ignore network error here; fallback below or show retry
+      }
+    }
+
+    if (hiveStoreUrl.isNotEmpty) {
+      return hiveStoreUrl;
+    }
+    return HiHiveConstants.hiveStoreFallbackUrl;
+  }
+
+  Future<void> _initPortal() async {
+    setState(() {
+      _loadingUrl = true;
+      _errorMsg = null;
+      _autoClickedQrRecord = false;
+    });
+
+    try {
+      final activeSession =
+          AuthService.instance.currentSession ?? widget.session;
+      _bridge = WebPluginBridge(
+        controller: _controller,
+        session: activeSession,
+        onTitleChanged: widget.onTitleChanged,
+        onGoBack: () async {
+          if (await _controller.canGoBack()) {
+            await _controller.goBack();
+          } else {
+            widget.onRequestExit?.call();
+          }
+        },
+        onPromptPopup: (title, desc, btn) {
+          if (!mounted) return;
+          showDialog<void>(
+            context: context,
+            builder: (ctx) => AlertDialog(
+              title: Text(title),
+              content: Text(desc),
+              actions: [
+                FilledButton(
+                  onPressed: () => Navigator.of(ctx).pop(),
+                  child: Text(btn.isNotEmpty ? btn : 'OK'),
+                ),
+              ],
+            ),
+          );
+        },
+        onRequestQrScan: ({bool specialQr = false}) async {
+          if (!mounted) return null;
+          return Navigator.of(context).push<String>(
+            MaterialPageRoute(
+              builder: (_) => Scaffold(
+                appBar: AppBar(title: const Text('Scan UTAR Attendance QR')),
+                body: const ScannerTab(returnRawQrOnly: true),
+              ),
+            ),
+          );
+        },
+      );
+
+      await _bridge.syncCookiesToWebView();
+      await _controller.addJavaScriptChannel(
+        'ReactNativeWebViewBridge',
+        onMessageReceived: (JavaScriptMessage message) {
+          _bridge.handleJsMessage(message.message);
+        },
+      );
+      await _controller.setNavigationDelegate(
+        NavigationDelegate(
+          onProgress: (p) {
+            if (mounted) setState(() => _progress = p);
+          },
+          onPageStarted: (_) async {
+            await _controller.runJavaScript(WebPluginBridge.jsShim);
+          },
+          onPageFinished: (_) async {
+            await _controller.runJavaScript(WebPluginBridge.jsShim);
+            final back = await _controller.canGoBack();
+            if (mounted) setState(() => _canGoBack = back);
+            if (widget.autoOpenQrRecord && !_autoClickedQrRecord) {
+              _scheduleAutoOpenQrRecord();
+            }
+          },
+          onWebResourceError: (err) {
+            if (err.isForMainFrame == true && mounted) {
+              setState(() => _errorMsg = err.description);
+            }
+          },
+        ),
+      );
+
+      final url = await _resolveTargetUrl();
+      _resolvedHomeUrl = url;
+      if (!mounted) return;
+      setState(() => _loadingUrl = false);
+      await _controller.loadRequest(Uri.parse(url));
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _loadingUrl = false;
+          _errorMsg = e.toString();
+        });
+      }
+    }
+  }
+
+  /// Automatically clicks "QR Class Attendance Record" on the Hive Store tile list (Image 2 -> Image 3)
+  /// so students land directly on their official UTAR course attendance percentages.
+  Future<void> _scheduleAutoOpenQrRecord() async {
+    const tryClickJs = '''
+      (function() {
+        var nodes = document.querySelectorAll('a, button, div, span, li, p, h1, h2, h3, h4');
+        for (var i = 0; i < nodes.length; i++) {
+          var txt = (nodes[i].innerText || nodes[i].textContent || '').trim();
+          if (txt === 'QR Class Attendance Record' ||
+              (txt.indexOf('QR Class') !== -1 && txt.indexOf('Attendance Record') !== -1 && txt.length < 90)) {
+            var clickable = nodes[i].closest('a, button, [onclick], [role="button"]') || nodes[i];
+            clickable.click();
+            return 'CLICKED';
+          }
+        }
+        return 'NOT_FOUND';
+      })();
+    ''';
+
+    for (var attempt = 0; attempt < 8; attempt++) {
+      if (!mounted || _autoClickedQrRecord) return;
+      try {
+        final res = await _controller.runJavaScriptReturningResult(tryClickJs);
+        final str = res.toString().replaceAll('"', '');
+        if (str == 'CLICKED') {
+          _autoClickedQrRecord = true;
+          return;
+        }
+      } catch (_) {
+        // Ignore while DOM settles
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+
+    return Column(
+      children: [
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+          decoration: BoxDecoration(
+            color: scheme.surfaceContainerLow,
+            border: Border(bottom: BorderSide(color: scheme.outlineVariant)),
+          ),
+          child: Row(
+            children: [
+              IconButton(
+                onPressed: _canGoBack ? () => _controller.goBack() : null,
+                icon: const Icon(Icons.arrow_back_rounded, size: 20),
+                tooltip: 'Back',
+              ),
+              if (_resolvedHomeUrl != null)
+                IconButton(
+                  onPressed: () {
+                    _autoClickedQrRecord = true;
+                    _controller.loadRequest(Uri.parse(_resolvedHomeUrl!));
+                  },
+                  icon: const Icon(Icons.storefront_outlined, size: 20),
+                  tooltip: 'Hive Store Menu',
+                ),
+              Expanded(
+                child: Text(
+                  widget.autoOpenQrRecord
+                      ? 'UTAR Official Attendance Record (Hive Store)'
+                      : 'WebPlugIn Portal',
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
+              TextButton.icon(
+                onPressed: () {
+                  _autoClickedQrRecord = false;
+                  if (_resolvedHomeUrl != null && widget.autoOpenQrRecord) {
+                    _controller.loadRequest(Uri.parse(_resolvedHomeUrl!));
+                  } else {
+                    _controller.reload();
+                  }
+                },
+                icon: const Icon(Icons.refresh_rounded, size: 17),
+                label: const Text('刷新'),
+              ),
+            ],
+          ),
+        ),
+        if (_loadingUrl || _progress < 100)
+          LinearProgressIndicator(
+            value: _loadingUrl ? null : _progress / 100,
+            minHeight: 2.5,
+          ),
+        if (_errorMsg != null)
+          MaterialBanner(
+            backgroundColor: scheme.errorContainer,
+            content: Text(
+              '页面加载失败：$_errorMsg',
+              style: TextStyle(fontSize: 12.5, color: scheme.onErrorContainer),
+            ),
+            actions: [
+              TextButton(
+                onPressed: _initPortal,
+                child: const Text('重试'),
+              ),
+            ],
+          ),
+        Expanded(
+          child: _loadingUrl
+              ? const Center(child: CircularProgressIndicator())
+              : WebViewWidget(controller: _controller),
+        ),
+      ],
+    );
+  }
+}
+
+class WebPlugInScreen extends StatefulWidget {
+  const WebPlugInScreen({
+    super.key,
+    required this.session,
+    this.initialUrl,
+    this.title = 'UTAR WebPlugIn Portal',
+    this.autoOpenQrRecord = false,
+  });
+
+  final UserSession session;
+  final String? initialUrl;
+  final String title;
+  final bool autoOpenQrRecord;
+
+  @override
+  State<WebPlugInScreen> createState() => _WebPlugInScreenState();
+}
+
+class _WebPlugInScreenState extends State<WebPlugInScreen> {
+  late String _title = widget.title;
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(_title, maxLines: 1, overflow: TextOverflow.ellipsis),
+      ),
+      body: WebPlugInPortalView(
+        session: widget.session,
+        initialUrl: widget.initialUrl ?? HiHiveConstants.webPlugInBaseUrl,
+        autoOpenQrRecord: widget.autoOpenQrRecord,
+        onTitleChanged: (t) {
+          if (mounted && t.trim().isNotEmpty) {
+            setState(() => _title = t.trim());
+          }
+        },
+        onRequestExit: () {
+          if (mounted) Navigator.of(context).maybePop();
+        },
+      ),
+    );
+  }
+}
