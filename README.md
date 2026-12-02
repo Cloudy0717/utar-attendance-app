@@ -4,17 +4,12 @@ Standalone, lightweight Flutter Android client focused exclusively on **UTAR att
 
 <p>
   <a href="https://github.com/Cloudy0717/utar-attendance-app/releases/latest/download/utar-attendance-app.apk">
-    <img src="https://img.shields.io/badge/Download_APK-v1.0.2-2ea44f?style=for-the-badge&logo=android&logoColor=white" alt="Download APK" />
-  </a>
-  <a href="https://github.com/Cloudy0717/utar-attendance-app/releases/latest">
-    <img src="https://img.shields.io/badge/GitHub-Releases-1E3A5F?style=for-the-badge&logo=github&logoColor=white" alt="GitHub Releases" />
+    <img src="assets/download-button.svg" width="380" height="96" alt="Download the latest APK">
   </a>
 </p>
 
-## Download
-
-- **[Download Latest APK (v1.0.2)](https://github.com/Cloudy0717/utar-attendance-app/releases/latest/download/utar-attendance-app.apk)**
-- All versions & release notes: **[Releases](https://github.com/Cloudy0717/utar-attendance-app/releases)**
+[Download the latest APK](https://github.com/Cloudy0717/utar-attendance-app/releases/latest/download/utar-attendance-app.apk) ·
+[All releases](https://github.com/Cloudy0717/utar-attendance-app/releases)
 
 ## Features
 - **Live Camera QR Scan & Scan From Gallery**: Supports UTAR `Q01` (Class), `E01` (Event), and `LQR` QR codes (`mobile_scanner` + `image_picker`), with genuine device GPS verification when required (`geolocator`).

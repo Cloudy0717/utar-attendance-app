@@ -18,15 +18,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Java 17
+      - name: Setup Java 21
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
-          java-version: '17'
+          java-version: '21'
 
-      - name: Setup Flutter
+      - name: Setup Flutter 3.44.6
         uses: subosito/flutter-action@v2
         with:
+          flutter-version: '3.44.6'
           channel: 'stable'
           cache: true
 
@@ -37,6 +38,15 @@ jobs:
         run: |
           flutter analyze
           flutter test -r expanded
+
+      - name: Prepare Android Gradle environment for Linux CI
+        shell: bash
+        run: |
+          sed -i '/^org\.gradle\.java\.home=/d' android/gradle.properties
+          sed -i 's/-Xmx8G/-Xmx4G/g; s/-XX:MaxMetaspaceSize=4G/-XX:MaxMetaspaceSize=1G/g' android/gradle.properties
+          if [ -n "${ANDROID_HOME:-}" ] && [ -x "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          fi
 
       - name: Build release APK
         run: flutter build apk --release
