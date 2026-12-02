@@ -14,6 +14,7 @@ import 'api_client.dart';
 import 'attendance_service.dart';
 import 'crypto_service.dart';
 import 'device_service.dart';
+import 'location_service.dart';
 import 'storage_service.dart';
 
 typedef RequestQrScanCallback = Future<String?> Function({bool specialQr});
@@ -45,6 +46,36 @@ class WebPluginBridge {
   String _lastTokenDate = '';
   String _encodedWebToken = '';
   String _generalDataPrefix = '';
+  Completer<void>? _authCompleter;
+  int _messageCount = 0;
+
+  int get messageCount => _messageCount;
+
+  /// Clears cached dynamic tokens and auth completion state before a full portal reload
+  /// so refreshed pages always perform a fresh WebPlugIn auth handshake.
+  void resetAuthTokens() {
+    _lastHashUtc = '';
+    _lastToken = '';
+    _lastTokenDate = '';
+    _encodedWebToken = '';
+    _messageCount = 0;
+    final pending = _authCompleter;
+    if (pending != null && !pending.isCompleted) {
+      pending.complete();
+    }
+    _authCompleter = null;
+  }
+
+  /// Waits for an in-flight `WEB_APP_TOKEN` ('103') handshake if one is active.
+  /// Returns `true` if a handshake was awaited.
+  Future<bool> waitForPendingAuth({
+    Duration timeout = const Duration(seconds: 5),
+  }) async {
+    final completer = _authCompleter;
+    if (completer == null || completer.isCompleted) return false;
+    await completer.future.timeout(timeout, onTimeout: () {});
+    return true;
+  }
 
   static const String jsShim = '''
     (function() {
@@ -75,8 +106,10 @@ class WebPluginBridge {
     }
   }
 
-  Future<void> _ensureSessionToken() async {
-    if (_lastToken.isNotEmpty && _lastTokenDate.isNotEmpty) return;
+  Future<void> _ensureSessionToken({bool forceRefresh = false}) async {
+    if (!forceRefresh && _lastToken.isNotEmpty && _lastTokenDate.isNotEmpty) {
+      return;
+    }
     final device = await DeviceService.instance.getDeviceInfo();
     final pair = CryptoService.retrieveToken(
       deviceId: device.deviceId,
@@ -91,6 +124,7 @@ class WebPluginBridge {
   Future<void> handleJsMessage(String rawMessage) async {
     final trimmed = rawMessage.trim();
     if (trimmed.isEmpty) return;
+    _messageCount++;
 
     String id = '';
     String subType = '';
@@ -233,11 +267,21 @@ class WebPluginBridge {
         final status = await Permission.camera.request();
         await _sendNativeCallback(id, status.isGranted ? '1' : '0');
       case HiHiveConstants.fieldCheckLocationPermission:
-        final granted = await Permission.locationWhenInUse.isGranted;
-        await _sendNativeCallback(id, granted ? '1' : '0');
+        await LocationService.instance.ensureLoaded();
+        if (LocationService.instance.isFixedMode) {
+          await _sendNativeCallback(id, '1');
+        } else {
+          final granted = await Permission.locationWhenInUse.isGranted;
+          await _sendNativeCallback(id, granted ? '1' : '0');
+        }
       case HiHiveConstants.fieldRequestLocationPermission:
-        final status = await Permission.locationWhenInUse.request();
-        await _sendNativeCallback(id, status.isGranted ? '1' : '0');
+        await LocationService.instance.ensureLoaded();
+        if (LocationService.instance.isFixedMode) {
+          await _sendNativeCallback(id, '1');
+        } else {
+          final status = await Permission.locationWhenInUse.request();
+          await _sendNativeCallback(id, status.isGranted ? '1' : '0');
+        }
       case HiHiveConstants.fieldCheckWriteStoragePermission:
       case HiHiveConstants.fieldCheckReadStoragePermission:
         final granted = await Permission.photos.isGranted ||
@@ -333,54 +377,77 @@ class WebPluginBridge {
   /// performs `/plugins/WebPlugIn?uid=...&type=auth&data=...` handshake,
   /// and notifies JS with `'1'` (authenticated) or `'0'` (failed).
   Future<void> _handleWebAppTokenHandshake({required String secretParam}) async {
-    await _ensureSessionToken();
-    final keySeed = secretParam.isNotEmpty ? secretParam : _lastToken;
-    final currentUrl = await controller.currentUrl() ?? '';
-    final encodedCurrentUrl = Uri.encodeComponent(currentUrl);
-    final webAppData = await CryptoService.generateWebviewAppToken(
-      param1: keySeed,
-      param2: encodedCurrentUrl,
-      token: _lastToken,
-      tokenDate: _lastTokenDate,
-    );
-    _encodedWebToken = Uri.encodeComponent(webAppData);
-
-    final authUrl =
-        '${HiHiveConstants.webPlugInBaseUrl}?uid=${session.email}&type=auth&data=$_encodedWebToken';
+    final prev = _authCompleter;
+    if (prev != null && !prev.isCompleted) {
+      prev.complete();
+    }
+    final completer = Completer<void>();
+    _authCompleter = completer;
 
     try {
-      final resp = await ApiClient.instance.getWebPlugin(authUrl);
-      if (resp.statusCode == 200 && (resp.data ?? '').trim().isNotEmpty) {
-        final bodyStr = resp.data!.trim();
-        var dataCipher = bodyStr;
-        if (bodyStr.startsWith('{')) {
-          final parsed = jsonDecode(bodyStr);
-          if (parsed is Map) {
-            dataCipher = (parsed['data'] ?? '').toString();
+      await _ensureSessionToken(forceRefresh: true);
+      final keySeed = secretParam.isNotEmpty ? secretParam : _lastToken;
+      final currentUrl = await controller.currentUrl() ?? '';
+      final encodedCurrentUrl = Uri.encodeComponent(currentUrl);
+      final webAppData = await CryptoService.generateWebviewAppToken(
+        param1: keySeed,
+        param2: encodedCurrentUrl,
+        token: _lastToken,
+        tokenDate: _lastTokenDate,
+      );
+      _encodedWebToken = Uri.encodeComponent(webAppData);
+
+      final authUrl =
+          '${HiHiveConstants.webPlugInBaseUrl}?uid=${session.email}&type=auth&data=$_encodedWebToken';
+
+      try {
+        final resp = await ApiClient.instance.getWebPlugin(authUrl);
+        if (resp.statusCode == 200 && (resp.data ?? '').trim().isNotEmpty) {
+          final bodyStr = resp.data!.trim();
+          var dataCipher = bodyStr;
+          if (bodyStr.startsWith('{')) {
+            final parsed = jsonDecode(bodyStr);
+            if (parsed is Map) {
+              dataCipher = (parsed['data'] ?? '').toString();
+            }
+          }
+          if (dataCipher.isNotEmpty) {
+            final aesKey = CryptoService.md5LowerHex(keySeed).substring(0, 16);
+            final decrypted = await CryptoService.aesDecrypt(dataCipher, aesKey);
+            final parts = decrypted.split(HiHiveConstants.scanHiveParamSeparator);
+            if (parts.length > 1) {
+              await syncCookiesToWebView();
+              await _sendNativeCallback(HiHiveConstants.fieldWebAppToken, '1',
+                  unquotedValue: true);
+              return;
+            }
           }
         }
-        if (dataCipher.isNotEmpty) {
-          final aesKey = CryptoService.md5LowerHex(keySeed).substring(0, 16);
-          final decrypted = await CryptoService.aesDecrypt(dataCipher, aesKey);
-          final parts = decrypted.split(HiHiveConstants.scanHiveParamSeparator);
-          if (parts.length > 1) {
-            await syncCookiesToWebView();
-            await _sendNativeCallback(HiHiveConstants.fieldWebAppToken, '1',
-                unquotedValue: true);
-            return;
-          }
-        }
+      } catch (_) {
+        // Fall through to failure callback below
       }
-    } catch (_) {
-      // Fall through to failure callback below
+      await _sendNativeCallback(HiHiveConstants.fieldWebAppToken, '0',
+          unquotedValue: true);
+    } finally {
+      if (!completer.isCompleted) {
+        completer.complete();
+      }
+      if (identical(_authCompleter, completer)) {
+        _authCompleter = null;
+      }
     }
-    await _sendNativeCallback(HiHiveConstants.fieldWebAppToken, '0',
-        unquotedValue: true);
   }
 
-  /// HiHive WebView FIELDTYPE '11' joins authentic device coordinates with pipe `|` (`"$lat|$lng"`).
+  /// HiHive WebView FIELDTYPE '11' joins coordinates with pipe `|` (`"$lat|$lng"`).
+  /// Uses the selected fixed Block preset when active; otherwise reads real device GPS.
   Future<String> _getWebViewLocationPipe() async {
     try {
+      await LocationService.instance.ensureLoaded();
+      final preset = LocationService.instance.selectedPreset;
+      if (preset != null) {
+        return preset.webViewLocationPipe;
+      }
+
       final enabled = await Geolocator.isLocationServiceEnabled();
       if (!enabled) return '0|0';
       var perm = await Geolocator.checkPermission();

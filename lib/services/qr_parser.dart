@@ -63,25 +63,97 @@ class QrParser {
     );
   }
 
-  /// Converts HTML-formatted HiHive responses (`<br/>`, entities) into clean readable text.
+  /// Converts HTML-formatted HiHive responses (`<style>`, `<script>`, `<br/>`,
+  /// tags, and named/numeric entities) into clean readable plain text.
   static String stripHtml(String raw) {
     if (raw.isEmpty) return '';
-    var text = raw.replaceAll(RegExp(r'<br\s*/?>', caseSensitive: false), '\n');
-    text = text.replaceAll(RegExp(r'</(p|div|li|tr|h[1-6])>', caseSensitive: false), '\n');
-    text = text.replaceAll(RegExp(r'<[^>]*>'), '');
-    text = text
-        .replaceAll('&nbsp;', ' ')
-        .replaceAll('&amp;', '&')
-        .replaceAll('&lt;', '<')
-        .replaceAll('&gt;', '>')
-        .replaceAll('&quot;', '"')
-        .replaceAll('&#39;', "'");
+    var text = raw
+        .replaceAll(
+          RegExp(r'<!--[\s\S]*?-->', caseSensitive: false),
+          '',
+        )
+        .replaceAll(
+          RegExp(r'<style\b[^>]*>[\s\S]*?</style>', caseSensitive: false),
+          '',
+        )
+        .replaceAll(
+          RegExp(r'<script\b[^>]*>[\s\S]*?</script>', caseSensitive: false),
+          '',
+        );
+
+    text = _removeTagsPass(text);
+    text = _decodeHtmlEntities(text);
+
+    // Handle double-escaped HTML such as `&lt;div&gt;...&lt;/div&gt;`.
+    if (RegExp(r'<\/?[a-zA-Z][^>]*>').hasMatch(text)) {
+      text = _removeTagsPass(text);
+      text = _decodeHtmlEntities(text);
+    }
+
     final lines = text
+        .replaceAll('\u00A0', ' ')
         .split('\n')
         .map((line) => line.replaceAll(RegExp(r'[ \t]+'), ' ').trim())
         .where((line) => line.isNotEmpty)
         .toList();
     return lines.join('\n');
+  }
+
+  /// Formats a raw server response (`rawResponse`) into readable lines,
+  /// optionally stripping HTML tags while expanding `:*:` / `:-:` delimiters.
+  static String formatReadablePayload(
+    String raw, {
+    bool stripHtmlTags = true,
+  }) {
+    if (raw.isEmpty) return '';
+    if (!stripHtmlTags) return raw;
+    if (!raw.contains(HiHiveConstants.scanHiveSeparator)) {
+      return stripHtml(raw);
+    }
+    final segments = raw
+        .split(HiHiveConstants.scanHiveSeparator)
+        .map((part) => stripHtml(part.replaceAll(HiHiveConstants.scanHiveParamSeparator, ' · ')))
+        .where((part) => part.isNotEmpty)
+        .toList();
+    return segments.join('\n');
+  }
+
+  static String _removeTagsPass(String input) {
+    var text = input.replaceAll(RegExp(r'<br\s*/?>', caseSensitive: false), '\n');
+    text = text.replaceAll(
+      RegExp(r'</?(p|div|li|tr|td|th|h[1-6]|section|article|header|footer)\b[^>]*>',
+          caseSensitive: false),
+      '\n',
+    );
+    return text.replaceAll(RegExp(r'<[^>]*>', dotAll: true), '');
+  }
+
+  static String _decodeHtmlEntities(String input) {
+    var text = input
+        .replaceAll('&nbsp;', ' ')
+        .replaceAll('&amp;', '&')
+        .replaceAll('&lt;', '<')
+        .replaceAll('&gt;', '>')
+        .replaceAll('&quot;', '"')
+        .replaceAll('&#39;', "'")
+        .replaceAll('&apos;', "'")
+        .replaceAll('&rsquo;', "'")
+        .replaceAll('&lsquo;', "'")
+        .replaceAll('&rdquo;', '"')
+        .replaceAll('&ldquo;', '"')
+        .replaceAll('&mdash;', '—')
+        .replaceAll('&ndash;', '–');
+    text = text.replaceAllMapped(RegExp(r'&#(\d+);'), (m) {
+      final code = int.tryParse(m.group(1) ?? '');
+      if (code == null || code <= 0 || code > 0x10FFFF) return m.group(0)!;
+      return String.fromCharCode(code);
+    });
+    text = text.replaceAllMapped(RegExp(r'&#x([0-9a-fA-F]+);'), (m) {
+      final code = int.tryParse(m.group(1) ?? '', radix: 16);
+      if (code == null || code <= 0 || code > 0x10FFFF) return m.group(0)!;
+      return String.fromCharCode(code);
+    });
+    return text;
   }
 
   static List<AttendanceField> _extractStructuredFields(

@@ -13,6 +13,7 @@ import 'api_client.dart';
 import 'auth_service.dart';
 import 'crypto_service.dart';
 import 'device_service.dart';
+import 'location_service.dart';
 import 'qr_parser.dart';
 import 'storage_service.dart';
 
@@ -90,7 +91,7 @@ class AttendanceService extends ChangeNotifier {
 
   /// Processes a scanned or gallery-decoded QR code end-to-end:
   /// 1. Validates prefix (`E01`, `LQR`, `Q01`) & AES decrypts payload.
-  /// 2. Acquires real device GPS if required (`parts[1] == '1'`).
+  /// 2. Resolves selected fixed Block coordinates or acquires real device GPS if required (`parts[1] == '1'`).
   /// 3. Submits encrypted attendance request if online; queues locally if offline or timed out.
   Future<AttendanceSubmissionResult> processQrCode({
     required String rawQr,
@@ -128,10 +129,10 @@ class AttendanceService extends ChangeNotifier {
     double? lng;
     var gpsCoords = '0${HiHiveConstants.scanHiveSeparator}0';
     if (parsed.requiresGps) {
-      final pos = await _acquireRealPosition();
-      lat = pos.latitude;
-      lng = pos.longitude;
-      gpsCoords = '${pos.latitude}${HiHiveConstants.scanHiveSeparator}${pos.longitude}';
+      final resolved = await resolveSubmissionLocation();
+      lat = resolved.latitude;
+      lng = resolved.longitude;
+      gpsCoords = resolved.scanHiveGpsCoords;
     }
 
     final connectivity = await Connectivity().checkConnectivity();
@@ -406,6 +407,17 @@ class AttendanceService extends ChangeNotifier {
     } catch (e) {
       return (position: null, statusLabel: '定位检测异常: $e');
     }
+  }
+
+  /// Resolves the coordinates to attach when a QR requires GPS (`gpsFlag == '1'`):
+  /// returns the selected fixed Block preset immediately if enabled, or real device GPS.
+  Future<ResolvedLocation> resolveSubmissionLocation() {
+    return LocationService.instance.resolveLocation(
+      fetchDevicePosition: () async {
+        final pos = await _acquireRealPosition();
+        return (latitude: pos.latitude, longitude: pos.longitude);
+      },
+    );
   }
 
   /// Acquires real GPS position when QR explicitly sets gpsFlag == '1'.

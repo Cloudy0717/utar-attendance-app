@@ -5,7 +5,9 @@ import 'package:permission_handler/permission_handler.dart';
 
 import '../models/attendance_record.dart';
 import '../services/attendance_service.dart';
+import '../services/location_service.dart';
 import '../services/qr_parser.dart';
+import '../widgets/block_location_selector.dart';
 import 'result_dialog.dart';
 
 class ScannerTab extends StatefulWidget {
@@ -45,8 +47,14 @@ class _ScannerTabState extends State<ScannerTab> with WidgetsBindingObserver {
       detectionTimeoutMs: 450,
     );
     _checkPermission();
-    if (!widget.returnRawQrOnly) {
-      _refreshGpsStatus(requestPerm: false);
+    _initLocationMode();
+  }
+
+  Future<void> _initLocationMode() async {
+    await LocationService.instance.ensureLoaded();
+    if (!mounted) return;
+    if (!widget.returnRawQrOnly && !LocationService.instance.isFixedMode) {
+      await _refreshGpsStatus(requestPerm: false);
     }
   }
 
@@ -260,49 +268,13 @@ class _ScannerTabState extends State<ScannerTab> with WidgetsBindingObserver {
             ),
           ),
           const SizedBox(height: 12),
-          if (!widget.returnRawQrOnly) ...[
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-              decoration: BoxDecoration(
-                color: scheme.surfaceContainerHighest.withValues(alpha: 0.55),
-                borderRadius: BorderRadius.circular(12),
-              ),
-              child: Row(
-                children: [
-                  Icon(Icons.my_location_rounded,
-                      size: 18, color: scheme.primary),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      _gpsStatusLabel,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: scheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ),
-                  TextButton(
-                    onPressed:
-                        _refreshingGps ? null : () => _refreshGpsStatus(),
-                    style: TextButton.styleFrom(
-                      visualDensity: VisualDensity.compact,
-                      padding: const EdgeInsets.symmetric(horizontal: 8),
-                    ),
-                    child: _refreshingGps
-                        ? const SizedBox(
-                            width: 14,
-                            height: 14,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : const Text('刷新定位'),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 10),
-          ],
+          BlockLocationSelector(
+            gpsStatusLabel: _gpsStatusLabel,
+            refreshingGps: _refreshingGps,
+            onRefreshGps: _refreshingGps ? null : () => _refreshGpsStatus(),
+            onSwitchToRealGps: () => _refreshGpsStatus(requestPerm: false),
+          ),
+          const SizedBox(height: 10),
           Row(
             children: [
               Expanded(

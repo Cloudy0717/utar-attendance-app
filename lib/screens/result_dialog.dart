@@ -3,19 +3,26 @@ import 'package:intl/intl.dart';
 
 import '../models/attendance_record.dart';
 import '../services/auth_service.dart';
+import '../services/qr_parser.dart';
 import 'webplugin_screen.dart';
 
-class AttendanceResultSheet extends StatelessWidget {
+class AttendanceResultSheet extends StatefulWidget {
   const AttendanceResultSheet({
     super.key,
     this.receipt,
     this.queuedOfflineItem,
+    this.initialFilterHtml = true,
   });
 
   final AttendanceReceipt? receipt;
   final OfflineAttendanceItem? queuedOfflineItem;
+  final bool initialFilterHtml;
 
-  static Future<void> showReceipt(BuildContext context, AttendanceReceipt receipt) {
+  static Future<void> showReceipt(
+    BuildContext context,
+    AttendanceReceipt receipt, {
+    bool initialFilterHtml = true,
+  }) {
     return showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -23,7 +30,10 @@ class AttendanceResultSheet extends StatelessWidget {
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
       ),
-      builder: (_) => AttendanceResultSheet(receipt: receipt),
+      builder: (_) => AttendanceResultSheet(
+        receipt: receipt,
+        initialFilterHtml: initialFilterHtml,
+      ),
     );
   }
 
@@ -43,12 +53,19 @@ class AttendanceResultSheet extends StatelessWidget {
   }
 
   @override
+  State<AttendanceResultSheet> createState() => _AttendanceResultSheetState();
+}
+
+class _AttendanceResultSheetState extends State<AttendanceResultSheet> {
+  late bool _filterHtml = widget.initialFilterHtml;
+
+  @override
   Widget build(BuildContext context) {
-    final offline = queuedOfflineItem;
+    final offline = widget.queuedOfflineItem;
     if (offline != null) {
       return _buildOfflineSheet(context, offline);
     }
-    return _buildReceiptSheet(context, receipt!);
+    return _buildReceiptSheet(context, widget.receipt!);
   }
 
   Widget _buildOfflineSheet(BuildContext context, OfflineAttendanceItem item) {
@@ -123,6 +140,16 @@ class AttendanceResultSheet extends StatelessWidget {
     final accent = success ? Colors.green.shade700 : Colors.orange.shade800;
     final bgTint = success ? Colors.green.shade50 : Colors.orange.shade50;
 
+    final displayTitle = _filterHtml ? QrParser.stripHtml(r.title) : r.title;
+    final rawSource = r.rawResponse.isNotEmpty ? r.rawResponse : r.message;
+    final displayMessage = _filterHtml
+        ? QrParser.stripHtml(r.message.isNotEmpty ? r.message : r.rawResponse)
+        : rawSource;
+    final displayRawPayload = QrParser.formatReadablePayload(
+      r.rawResponse,
+      stripHtmlTags: _filterHtml,
+    );
+
     return SingleChildScrollView(
       padding: const EdgeInsets.fromLTRB(20, 16, 20, 28),
       child: Column(
@@ -148,7 +175,7 @@ class AttendanceResultSheet extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      r.title,
+                      displayTitle.isNotEmpty ? displayTitle : r.title,
                       style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
                     ),
                     const SizedBox(height: 2),
@@ -161,7 +188,31 @@ class AttendanceResultSheet extends StatelessWidget {
               ),
             ],
           ),
-          const SizedBox(height: 16),
+          const SizedBox(height: 12),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text(
+                _filterHtml ? '返回结果（已过滤 HTML）' : '返回结果（原始 HTML）',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+              FilterChip(
+                label: Text(
+                  _filterHtml ? '过滤 HTML' : '原始 HTML',
+                  style: const TextStyle(fontSize: 11.5),
+                ),
+                selected: _filterHtml,
+                visualDensity: VisualDensity.compact,
+                materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                onSelected: (v) => setState(() => _filterHtml = v),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
           Container(
             decoration: BoxDecoration(
               color: const Color(0xFFFFF8E1),
@@ -173,19 +224,31 @@ class AttendanceResultSheet extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 if (r.fields.isNotEmpty) ...[
-                  ...r.fields.map((f) => _kvRow(f.label, f.value)),
-                  if (r.message.isNotEmpty &&
-                      r.message != r.fields.first.value) ...[
+                  ...r.fields.map(
+                    (f) => _kvRow(
+                      f.label,
+                      _filterHtml ? QrParser.stripHtml(f.value) : f.value,
+                    ),
+                  ),
+                  if (displayMessage.isNotEmpty &&
+                      displayMessage !=
+                          (_filterHtml
+                              ? QrParser.stripHtml(r.fields.first.value)
+                              : r.fields.first.value)) ...[
                     const Divider(height: 16),
                     Text(
-                      r.message,
+                      displayMessage,
                       style: const TextStyle(fontSize: 14, height: 1.4),
                     ),
                   ],
                 ] else
-                  Text(
-                    r.message.isNotEmpty ? r.message : r.rawResponse,
-                    style: const TextStyle(fontSize: 15, height: 1.4),
+                  SelectableText(
+                    displayMessage.isNotEmpty ? displayMessage : r.rawResponse,
+                    style: TextStyle(
+                      fontSize: _filterHtml ? 15 : 12.5,
+                      fontFamily: _filterHtml ? null : 'monospace',
+                      height: 1.4,
+                    ),
                   ),
               ],
             ),
@@ -234,15 +297,23 @@ class AttendanceResultSheet extends StatelessWidget {
             ExpansionTile(
               tilePadding: EdgeInsets.zero,
               title: Text(
-                'Raw Server Payload',
+                _filterHtml
+                    ? 'Server Response (HTML Tags Filtered)'
+                    : 'Raw Server Payload',
                 style: TextStyle(fontSize: 12.5, color: scheme.onSurfaceVariant),
               ),
               children: [
                 Align(
                   alignment: Alignment.centerLeft,
                   child: SelectableText(
-                    r.rawResponse,
-                    style: const TextStyle(fontFamily: 'monospace', fontSize: 11.5),
+                    displayRawPayload.isNotEmpty
+                        ? displayRawPayload
+                        : r.rawResponse,
+                    style: TextStyle(
+                      fontFamily: _filterHtml ? null : 'monospace',
+                      fontSize: _filterHtml ? 13 : 11.5,
+                      height: 1.4,
+                    ),
                   ),
                 ),
               ],

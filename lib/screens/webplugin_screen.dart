@@ -37,6 +37,9 @@ class _WebPlugInPortalViewState extends State<WebPlugInPortalView> {
   bool _loadingUrl = true;
   bool _canGoBack = false;
   bool _autoClickedQrRecord = false;
+  bool _isRefreshing = false;
+  int _autoOpenGen = 0;
+  int? _activeLoopGen;
   String? _resolvedHomeUrl;
   String? _errorMsg;
 
@@ -136,6 +139,9 @@ class _WebPlugInPortalViewState extends State<WebPlugInPortalView> {
         NavigationDelegate(
           onProgress: (p) {
             if (mounted) setState(() => _progress = p);
+            if (p >= 5 && p <= 95) {
+              _controller.runJavaScript(WebPluginBridge.jsShim);
+            }
           },
           onPageStarted: (_) async {
             await _controller.runJavaScript(WebPluginBridge.jsShim);
@@ -145,7 +151,7 @@ class _WebPlugInPortalViewState extends State<WebPlugInPortalView> {
             final back = await _controller.canGoBack();
             if (mounted) setState(() => _canGoBack = back);
             if (widget.autoOpenQrRecord && !_autoClickedQrRecord) {
-              _scheduleAutoOpenQrRecord();
+              _scheduleAutoOpenQrRecord(_autoOpenGen);
             }
           },
           onWebResourceError: (err) {
@@ -159,6 +165,7 @@ class _WebPlugInPortalViewState extends State<WebPlugInPortalView> {
       final url = await _resolveTargetUrl();
       _resolvedHomeUrl = url;
       if (!mounted) return;
+      _autoOpenGen++;
       setState(() => _loadingUrl = false);
       await _controller.loadRequest(Uri.parse(url));
     } catch (e) {
@@ -171,38 +178,94 @@ class _WebPlugInPortalViewState extends State<WebPlugInPortalView> {
     }
   }
 
-  /// Automatically clicks "QR Class Attendance Record" on the Hive Store tile list (Image 2 -> Image 3)
-  /// so students land directly on their official UTAR course attendance percentages.
-  Future<void> _scheduleAutoOpenQrRecord() async {
+  /// Reloads the portal cleanly on Refresh without racing cached scripts or stale auth tokens.
+  Future<void> _refreshPortal() async {
+    if (_isRefreshing || _loadingUrl) return;
+    setState(() {
+      _isRefreshing = true;
+      _errorMsg = null;
+      _autoClickedQrRecord = false;
+      _activeLoopGen = null;
+    });
+    _autoOpenGen++;
+
+    try {
+      _bridge.resetAuthTokens();
+      await _controller.clearCache();
+      await _bridge.syncCookiesToWebView();
+      if (_resolvedHomeUrl != null && widget.autoOpenQrRecord) {
+        await _controller.loadRequest(Uri.parse(_resolvedHomeUrl!));
+      } else {
+        await _controller.reload();
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isRefreshing = false);
+      }
+    }
+  }
+
+  /// Waits for Hive Store auth handshake & tile rendering before clicking
+  /// "QR Class Attendance Record" (Image 2 -> Image 3) so we never click
+  /// while the menu only shows `Feedback` or before cookies/tokens are ready.
+  Future<void> _scheduleAutoOpenQrRecord(int gen) async {
+    if (_activeLoopGen == gen) return;
+    _activeLoopGen = gen;
+
     const tryClickJs = '''
       (function() {
+        var bodyTxt = (document.body && (document.body.innerText || document.body.textContent)) || '';
+        if (bodyTxt.indexOf('Total Class Hours') !== -1 || bodyTxt.indexOf('Student ID:') !== -1) {
+          return 'ALREADY_OPEN';
+        }
         var nodes = document.querySelectorAll('a, button, div, span, li, p, h1, h2, h3, h4');
         for (var i = 0; i < nodes.length; i++) {
           var txt = (nodes[i].innerText || nodes[i].textContent || '').trim();
           if (txt === 'QR Class Attendance Record' ||
               (txt.indexOf('QR Class') !== -1 && txt.indexOf('Attendance Record') !== -1 && txt.length < 90)) {
             var clickable = nodes[i].closest('a, button, [onclick], [role="button"]') || nodes[i];
-            clickable.click();
-            return 'CLICKED';
+            var rect = clickable.getBoundingClientRect();
+            if (rect.width > 0 && rect.height > 0) {
+              clickable.click();
+              return 'CLICKED';
+            }
           }
         }
         return 'NOT_FOUND';
       })();
     ''';
 
-    for (var attempt = 0; attempt < 8; attempt++) {
-      if (!mounted || _autoClickedQrRecord) return;
-      try {
-        final res = await _controller.runJavaScriptReturningResult(tryClickJs);
-        final str = res.toString().replaceAll('"', '');
-        if (str == 'CLICKED') {
-          _autoClickedQrRecord = true;
-          return;
+    // Let initial page JS fire its `103` auth request before polling for tiles
+    await Future<void>.delayed(const Duration(milliseconds: 450));
+
+    try {
+      for (var attempt = 0; attempt < 24; attempt++) {
+        if (!mounted || gen != _autoOpenGen || _autoClickedQrRecord) return;
+        final waitedAuth = await _bridge.waitForPendingAuth(
+          timeout: const Duration(seconds: 5),
+        );
+        if (!mounted || gen != _autoOpenGen || _autoClickedQrRecord) return;
+        if (waitedAuth) {
+          await Future<void>.delayed(const Duration(milliseconds: 300));
         }
-      } catch (_) {
-        // Ignore while DOM settles
+        if (!mounted || gen != _autoOpenGen || _autoClickedQrRecord) return;
+
+        try {
+          final res = await _controller.runJavaScriptReturningResult(tryClickJs);
+          final str = res.toString().replaceAll('"', '');
+          if (str == 'CLICKED' || str == 'ALREADY_OPEN') {
+            _autoClickedQrRecord = true;
+            return;
+          }
+        } catch (_) {
+          // Ignore while DOM settles
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 450));
       }
-      await Future<void>.delayed(const Duration(milliseconds: 500));
+    } finally {
+      if (_activeLoopGen == gen) {
+        _activeLoopGen = null;
+      }
     }
   }
 
@@ -228,6 +291,8 @@ class _WebPlugInPortalViewState extends State<WebPlugInPortalView> {
               if (_resolvedHomeUrl != null)
                 IconButton(
                   onPressed: () {
+                    _autoOpenGen++;
+                    _activeLoopGen = null;
                     _autoClickedQrRecord = true;
                     _controller.loadRequest(Uri.parse(_resolvedHomeUrl!));
                   },
@@ -248,15 +313,14 @@ class _WebPlugInPortalViewState extends State<WebPlugInPortalView> {
                 ),
               ),
               TextButton.icon(
-                onPressed: () {
-                  _autoClickedQrRecord = false;
-                  if (_resolvedHomeUrl != null && widget.autoOpenQrRecord) {
-                    _controller.loadRequest(Uri.parse(_resolvedHomeUrl!));
-                  } else {
-                    _controller.reload();
-                  }
-                },
-                icon: const Icon(Icons.refresh_rounded, size: 17),
+                onPressed: _isRefreshing ? null : _refreshPortal,
+                icon: _isRefreshing
+                    ? const SizedBox(
+                        width: 15,
+                        height: 15,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.refresh_rounded, size: 17),
                 label: const Text('刷新'),
               ),
             ],

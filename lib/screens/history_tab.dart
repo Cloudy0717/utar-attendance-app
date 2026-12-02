@@ -3,13 +3,17 @@ import 'package:intl/intl.dart';
 
 import '../models/attendance_record.dart';
 import '../services/attendance_service.dart';
+import '../services/qr_parser.dart';
 import '../services/storage_service.dart';
 import 'result_dialog.dart';
 
 enum _HistoryFilter { all, success, offlineOnly }
 
 class HistoryTab extends StatefulWidget {
-  const HistoryTab({super.key});
+  const HistoryTab({super.key, this.initialReceipts});
+
+  /// Optional test hook to render history items without requiring SQLite initialization.
+  final List<AttendanceReceipt>? initialReceipts;
 
   @override
   State<HistoryTab> createState() => _HistoryTabState();
@@ -19,13 +23,19 @@ class _HistoryTabState extends State<HistoryTab> {
   List<AttendanceReceipt> _all = const [];
   bool _loading = true;
   _HistoryFilter _filter = _HistoryFilter.all;
+  bool _filterHtmlTags = true;
   String _search = '';
 
   @override
   void initState() {
     super.initState();
     AttendanceService.instance.addListener(_reload);
-    _reload();
+    if (widget.initialReceipts != null) {
+      _all = widget.initialReceipts!;
+      _loading = false;
+    } else {
+      _reload();
+    }
   }
 
   @override
@@ -35,6 +45,7 @@ class _HistoryTabState extends State<HistoryTab> {
   }
 
   Future<void> _reload() async {
+    if (widget.initialReceipts != null) return;
     final rows = await StorageService.instance.getHistory();
     if (!mounted) return;
     setState(() {
@@ -54,11 +65,37 @@ class _HistoryTabState extends State<HistoryTab> {
       final hay = [
         r.title,
         r.message,
+        r.rawResponse,
+        QrParser.stripHtml(r.rawResponse),
         r.qrType,
         ...r.fields.map((f) => '${f.label} ${f.value}'),
       ].join(' ').toLowerCase();
       return hay.contains(q);
     }).toList();
+  }
+
+  String _cleanText(String raw) =>
+      _filterHtmlTags ? QrParser.stripHtml(raw) : raw;
+
+  String _buildSubtitle(AttendanceReceipt r) {
+    if (!_filterHtmlTags) {
+      return r.rawResponse.isNotEmpty ? r.rawResponse : r.message;
+    }
+    if (r.fields.isNotEmpty) {
+      final fieldsSummary = r.fields
+          .take(3)
+          .map((f) => '${f.label}: ${QrParser.stripHtml(f.value)}')
+          .join(' · ');
+      final msgClean = QrParser.stripHtml(r.message);
+      final firstClean = QrParser.stripHtml(r.fields.first.value);
+      if (msgClean.isNotEmpty && msgClean != firstClean) {
+        return '$fieldsSummary\n$msgClean';
+      }
+      return fieldsSummary;
+    }
+    final cleanedMsg = QrParser.stripHtml(r.message);
+    if (cleanedMsg.isNotEmpty) return cleanedMsg;
+    return QrParser.formatReadablePayload(r.rawResponse, stripHtmlTags: true);
   }
 
   String _formatIso(String iso) {
@@ -78,16 +115,58 @@ class _HistoryTabState extends State<HistoryTab> {
           padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
           child: Column(
             children: [
-              TextField(
-                decoration: InputDecoration(
-                  hintText: 'Search course code, event, message...',
-                  prefixIcon: const Icon(Icons.search_rounded),
-                  isDense: true,
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(12),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      decoration: InputDecoration(
+                        hintText: 'Search course code, event, message...',
+                        prefixIcon: const Icon(Icons.search_rounded),
+                        isDense: true,
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                      ),
+                      onChanged: (val) => setState(() => _search = val),
+                    ),
                   ),
-                ),
-                onChanged: (val) => setState(() => _search = val),
+                  const SizedBox(width: 8),
+                  Tooltip(
+                    message: _filterHtmlTags
+                        ? '当前已过滤 HTML 标签，点击查看原始返回'
+                        : '当前显示原始返回，点击过滤 HTML 标签',
+                    child: _filterHtmlTags
+                        ? FilledButton.tonalIcon(
+                            onPressed: () =>
+                                setState(() => _filterHtmlTags = false),
+                            icon: const Icon(
+                              Icons.cleaning_services_rounded,
+                              size: 16,
+                            ),
+                            label: const Text('过滤 HTML'),
+                            style: FilledButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 10,
+                              ),
+                            ),
+                          )
+                        : OutlinedButton.icon(
+                            onPressed: () =>
+                                setState(() => _filterHtmlTags = true),
+                            icon: const Icon(Icons.code_rounded, size: 16),
+                            label: const Text('原始 HTML'),
+                            style: OutlinedButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 10,
+                              ),
+                            ),
+                          ),
+                  ),
+                ],
               ),
               const SizedBox(height: 8),
               SingleChildScrollView(
@@ -157,12 +236,10 @@ class _HistoryTabState extends State<HistoryTab> {
                         separatorBuilder: (_, _) => const SizedBox(height: 8),
                         itemBuilder: (_, idx) {
                           final r = items[idx];
-                          final subtitlePrimary = r.fields.isNotEmpty
-                              ? r.fields
-                                  .take(3)
-                                  .map((f) => '${f.label}: ${f.value}')
-                                  .join(' · ')
-                              : r.message;
+                          final subtitlePrimary = _buildSubtitle(r);
+                          final displayTitle = r.fields.isNotEmpty
+                              ? _cleanText(r.fields.first.value)
+                              : _cleanText(r.title);
                           return Card(
                             elevation: 0,
                             shape: RoundedRectangleBorder(
@@ -170,7 +247,11 @@ class _HistoryTabState extends State<HistoryTab> {
                               side: BorderSide(color: scheme.outlineVariant),
                             ),
                             child: ListTile(
-                              onTap: () => AttendanceResultSheet.showReceipt(context, r),
+                              onTap: () => AttendanceResultSheet.showReceipt(
+                                context,
+                                r,
+                                initialFilterHtml: _filterHtmlTags,
+                              ),
                               leading: CircleAvatar(
                                 backgroundColor: r.isSuccess
                                     ? Colors.green.shade100
@@ -188,8 +269,8 @@ class _HistoryTabState extends State<HistoryTab> {
                                 children: [
                                   Expanded(
                                     child: Text(
-                                      r.fields.isNotEmpty
-                                          ? r.fields.first.value
+                                      displayTitle.isNotEmpty
+                                          ? displayTitle
                                           : r.title,
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
@@ -225,9 +306,12 @@ class _HistoryTabState extends State<HistoryTab> {
                                       padding: const EdgeInsets.only(top: 2),
                                       child: Text(
                                         subtitlePrimary,
-                                        maxLines: 2,
+                                        maxLines: _filterHtmlTags ? 4 : 5,
                                         overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(fontSize: 12.5),
+                                        style: TextStyle(
+                                          fontSize: _filterHtmlTags ? 12.5 : 11.5,
+                                          fontFamily: _filterHtmlTags ? null : 'monospace',
+                                        ),
                                       ),
                                     ),
                                   const SizedBox(height: 3),

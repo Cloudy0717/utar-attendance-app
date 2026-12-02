@@ -6,6 +6,7 @@ import 'screens/login_screen.dart';
 import 'services/api_client.dart';
 import 'services/attendance_service.dart';
 import 'services/auth_service.dart';
+import 'services/location_service.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -46,6 +47,7 @@ class _UtarAttendanceAppState extends State<UtarAttendanceApp>
 
   Future<void> _bootstrap() async {
     await ApiClient.instance.init();
+    await LocationService.instance.ensureLoaded();
     final saved = await AuthService.instance.restoreSession();
     await AttendanceService.instance.initAutoSync();
     if (!mounted) return;

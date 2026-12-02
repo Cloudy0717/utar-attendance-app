@@ -232,6 +232,28 @@ void main() {
         'https://www.hi-hive.com/QR?type=Q01&uid=alex%401utar.my&token=TOK%2B123&data=a%2Bb%2Fc%3D%3D',
       );
     });
+
+    test('stripHtml removes style/script/comments/double-escaped tags and decodes entities', () {
+      const messyHtml =
+          '<!-- hdr --><style>body{color:red}</style><script>alert(1)</script>'
+          '<div class="ok"><b>Attendance&#160;Taken!</b><br/>'
+          '&lt;span&gt;Course: UCCD2123&lt;/span&gt;&#x27;s&#39;</div>';
+      expect(
+        QrParser.stripHtml(messyHtml),
+        "Attendance Taken!\nCourse: UCCD2123's'",
+      );
+
+      const rawResp =
+          'Q01:*:u:*:t:*:d:*:x:*:<b>Hi Student</b><br/>Recorded.:*:1';
+      expect(
+        QrParser.formatReadablePayload(rawResp, stripHtmlTags: true),
+        'Q01\nu\nt\nd\nx\nHi Student\nRecorded.\n1',
+      );
+      expect(
+        QrParser.formatReadablePayload(rawResp, stripHtmlTags: false),
+        rawResp,
+      );
+    });
   });
 
   group('UserSession Serialization', () {
