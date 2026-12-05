@@ -211,11 +211,15 @@ class _QrVaultPanelState extends State<QrVaultPanel> {
           const SizedBox(height: 8),
           Row(
             children: [
-              Text(
-                '最近更新 ${_fmtIso(item.lastUsedAtIso)}',
-                style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant),
+              Expanded(
+                child: Text(
+                  '最近更新 ${_fmtIso(item.lastUsedAtIso)}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant),
+                ),
               ),
-              const Spacer(),
+              const SizedBox(width: 8),
               FilledButton.tonalIcon(
                 onPressed: () => widget.onSelectAsBase(item),
                 icon: const Icon(Icons.input_rounded, size: 16),

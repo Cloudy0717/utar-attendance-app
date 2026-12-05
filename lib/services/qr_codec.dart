@@ -30,7 +30,8 @@ class QrCodec {
       throw const FormatException('输入为空');
     }
 
-    if (cleaned.contains(HiHiveConstants.scanHiveParamSeparator)) {
+    if (cleaned.contains(HiHiveConstants.scanHiveParamSeparator) ||
+        cleaned.split(HiHiveConstants.scanHiveSeparator).length >= 3) {
       final plain = cleaned.replaceAll(RegExp(r'[\r\n]+'), '').trim();
       return _parseValidatedPlaintext(plain);
     }

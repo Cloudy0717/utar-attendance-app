@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -17,6 +19,7 @@ import 'package:utar_attendance_app/services/auth_service.dart';
 import 'package:utar_attendance_app/services/location_service.dart';
 import 'package:utar_attendance_app/services/qr_codec.dart';
 import 'package:utar_attendance_app/services/storage_service.dart';
+import 'package:utar_attendance_app/widgets/qr_vault_panel.dart';
 
 const String _samplePlain1 =
     'Q01:*:1:*:2:*:0:*:9000001:*:DEMO-101:-:Tutorial:-:1:-:2026-11-02 12:00:-:1.0:*:0';
@@ -653,6 +656,277 @@ void main() {
           () => StorageService.instance.getQrVaultItems(userEmail: 'student@1utar.my'),
         );
         expect(stored!.map((e) => e.serialId).toList(), <String>['9000002']);
+      },
+    );
+
+    testWidgets(
+      '定位 navigates carousel for zero-padded serial IDs and 清空结果 resets probe filter to all',
+      (tester) async {
+        const zeroPaddedPlain =
+            'Q01:*:1:*:2:*:0:*:009001:*:DEMO-101:-:Tutorial:-:1:-:2026-11-02 12:00:-:1.0:*:0';
+        final items = <QrVaultItem>[
+          QrVaultItem(
+            id: 1,
+            userEmail: 'student@1utar.my',
+            qrKey: QrCodec.buildCanonicalQrKey(zeroPaddedPlain, zeroPaddedPlain),
+            rawQr: 'Q01:*:${QrCodec.encryptPlaintext(zeroPaddedPlain)}',
+            decryptedPayload: zeroPaddedPlain,
+            qrType: 'Q01',
+            serialId: '009001',
+            courseCode: 'DEMO-101',
+            classType: 'Tutorial',
+            qrDatetime: '2026-11-02 12:00',
+            createdAtIso: '2026-12-01T08:00:00.000',
+            lastUsedAtIso: '2026-12-04T08:00:00.000',
+          ),
+        ];
+
+        await tester.pumpWidget(
+          _wrapWithApp(
+            GeneratorTab(
+              userEmail: 'student@1utar.my',
+              initialVaultItems: items,
+              probePlaintextForTest: ({
+                required plaintext,
+                required offset,
+                required lat,
+                required lon,
+                required status,
+                required timeoutMs,
+              }) async {
+                final meta = QrCodec.parsePlaintext(plaintext);
+                final body = offset == 1
+                    ? 'Q01:*:This version has bug to scan QR code:*:1'
+                    : '';
+                return QrProbeResult(
+                  serialId: meta.serialNumber,
+                  offset: offset,
+                  courseCode: meta.courseCode,
+                  classType: meta.classType,
+                  qrDatetime: meta.qrDatetime,
+                  plaintext: QrCodec.stripEnv(plaintext),
+                  fullPayload: QrCodec.appendEnv(
+                    plaintext,
+                    lat: lat,
+                    lon: lon,
+                    status: status,
+                  ),
+                  encryptedData: 'enc',
+                  ciphertext: 'Q01:*:enc',
+                  requestUrl: 'https://www.hi-hive.com/QR',
+                  classification: QrCodec.classifyProbeResponse(body),
+                  httpStatus: 200,
+                  durationMs: 10,
+                  responseBody: body,
+                );
+              },
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await _tapVisible(tester, find.text('设为基准').first);
+        await _tapVisible(tester, find.widgetWithText(ChoiceChip, '基准 + Offset'));
+        final countField = find.widgetWithText(TextField, '生成数量 Count');
+        await tester.ensureVisible(countField);
+        await tester.enterText(countField, '2');
+        await _tapVisible(tester, find.text('生成二维码序列'));
+        expect(find.text('ID 009001 · Offset 0'), findsOneWidget);
+
+        await _tapVisible(tester, find.text('一键校验本批'), settle: false);
+        await _pumpUntilLoaded(
+          tester,
+          () => find.widgetWithText(FilterChip, '全部 (2)').evaluate().isNotEmpty,
+        );
+
+        await _tapVisible(tester, find.text('定位').last);
+        expect(find.text('2 / 2'), findsOneWidget);
+        expect(find.text('ID 009002 · Offset +1'), findsOneWidget);
+
+        await _tapVisible(tester, find.widgetWithText(FilterChip, '可签到 (1)'));
+        expect(
+          tester.widget<FilterChip>(find.widgetWithText(FilterChip, '可签到 (1)')).selected,
+          isTrue,
+        );
+
+        await _tapVisible(tester, find.text('清空结果'));
+        expect(
+          tester.widget<FilterChip>(find.widgetWithText(FilterChip, '全部 (0)')).selected,
+          isTrue,
+        );
+        expect(
+          find.text('点击「校验当前」或「一键校验本批」后，结果会显示在此。'),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
+      'clearing base during _probeBatch disables sequence regen and aborts without RangeError or stale cards',
+      (tester) async {
+        final firstProbeCompleter = Completer<QrProbeResult>();
+        var probeCalls = 0;
+
+        final items = <QrVaultItem>[
+          QrVaultItem(
+            id: 1,
+            userEmail: 'student@1utar.my',
+            qrKey: QrCodec.buildCanonicalQrKey(_samplePlain1, _samplePlain1),
+            rawQr: 'Q01:*:${QrCodec.encryptPlaintext(_samplePlain1)}',
+            decryptedPayload: _samplePlain1,
+            qrType: 'Q01',
+            serialId: '9000001',
+            courseCode: 'DEMO-101',
+            classType: 'Tutorial',
+            qrDatetime: '2026-11-02 12:00',
+            createdAtIso: '2026-12-01T08:00:00.000',
+            lastUsedAtIso: '2026-12-04T08:00:00.000',
+          ),
+        ];
+
+        await tester.pumpWidget(
+          _wrapWithApp(
+            GeneratorTab(
+              userEmail: 'student@1utar.my',
+              initialVaultItems: items,
+              probePlaintextForTest: ({
+                required plaintext,
+                required offset,
+                required lat,
+                required lon,
+                required status,
+                required timeoutMs,
+              }) async {
+                probeCalls++;
+                if (probeCalls == 1) {
+                  return firstProbeCompleter.future;
+                }
+                final meta = QrCodec.parsePlaintext(plaintext);
+                return QrProbeResult(
+                  serialId: meta.serialNumber,
+                  offset: offset,
+                  courseCode: meta.courseCode,
+                  classType: meta.classType,
+                  qrDatetime: meta.qrDatetime,
+                  plaintext: QrCodec.stripEnv(plaintext),
+                  fullPayload: QrCodec.appendEnv(
+                    plaintext,
+                    lat: lat,
+                    lon: lon,
+                    status: status,
+                  ),
+                  encryptedData: 'enc',
+                  ciphertext: 'Q01:*:enc',
+                  requestUrl: 'https://www.hi-hive.com/QR',
+                  classification: QrCodec.classifyProbeResponse(''),
+                  httpStatus: 200,
+                  durationMs: 5,
+                  responseBody: '',
+                );
+              },
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await _tapVisible(tester, find.text('设为基准').first);
+        final countField = find.widgetWithText(TextField, '生成数量 Count');
+        await tester.ensureVisible(countField);
+        await tester.enterText(countField, '3');
+        await _tapVisible(tester, find.text('生成二维码序列'));
+
+        await _tapVisible(tester, find.text('一键校验本批'), settle: false);
+        await tester.pump();
+
+        // While batch probing is active, 生成二维码序列 button must be disabled.
+        final genButton = tester.widget<ButtonStyleButton>(
+          find.ancestor(
+            of: find.text('生成二维码序列'),
+            matching: find.byWidgetPredicate((w) => w is ButtonStyleButton),
+          ),
+        );
+        expect(genButton.onPressed, isNull);
+
+        // Clear base mid-flight while probe 1 is pending.
+        await _tapVisible(tester, find.text('清空'), settle: false);
+        await tester.pump();
+
+        firstProbeCompleter.complete(
+          const QrProbeResult(
+            serialId: 9000002,
+            offset: 1,
+            courseCode: 'DEMO-101',
+            classType: 'Tutorial',
+            qrDatetime: '2026-11-02 12:00',
+            plaintext: _samplePlain1,
+            fullPayload: _samplePlain1,
+            encryptedData: 'enc',
+            ciphertext: 'Q01:*:enc',
+            requestUrl: 'https://www.hi-hive.com/QR',
+            classification: QrProbeClassification(
+              verdict: QrProbeVerdict.notfound,
+              label: '查无此记录',
+              note: 'empty',
+            ),
+            httpStatus: 200,
+            durationMs: 10,
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(probeCalls, 1);
+
+        // Re-apply base with a different offset and generate sequence: no stale probe cards leaked.
+        await _tapVisible(tester, find.text('设为基准').first);
+        final offsetField = find.widgetWithText(TextField, '起始偏移 Offset');
+        await tester.ensureVisible(offsetField);
+        await tester.enterText(offsetField, '10');
+        await _tapVisible(tester, find.text('生成二维码序列'));
+        expect(find.widgetWithText(FilterChip, '全部 (0)'), findsOneWidget);
+        expect(find.text('查无此记录'), findsNothing);
+        expect(find.text('ID 9000002 · Offset +1'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'renders QrVaultPanel at 320px narrow width with zero overflow errors',
+      (tester) async {
+        await tester.pumpWidget(
+          _wrapWithApp(
+            Center(
+              child: SizedBox(
+                width: 320,
+                child: QrVaultPanel(
+                  items: const <QrVaultItem>[
+                    QrVaultItem(
+                      id: 1,
+                      userEmail: 'student@1utar.my',
+                      qrKey: 'k1',
+                      rawQr: 'Q01:*:abc',
+                      decryptedPayload: _samplePlain1,
+                      qrType: 'Q01',
+                      serialId: '900000123456',
+                      courseCode: 'UCCD-VERY-LONG-COURSE-CODE-101',
+                      classType: 'Tutorial',
+                      qrDatetime: '2026-11-02 12:00',
+                      createdAtIso: '2026-12-01T08:00:00.000',
+                      lastUsedAtIso: '2026-12-04T08:00:00.000',
+                    ),
+                  ],
+                  courses: const <String>['UCCD-VERY-LONG-COURSE-CODE-101'],
+                  selectedCourse: null,
+                  onCourseSelected: (_) {},
+                  onSelectAsBase: (_) {},
+                  onDeleteItem: (_) async {},
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(find.text('设为基准'), findsOneWidget);
       },
     );
   });

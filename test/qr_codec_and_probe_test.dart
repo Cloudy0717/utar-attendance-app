@@ -11,10 +11,12 @@ import 'package:utar_attendance_app/services/qr_probe_service.dart';
 class _CapturingAdapter implements HttpClientAdapter {
   _CapturingAdapter({
     this.body = '',
+    this.statusCode = 200,
     this.errorType,
   });
 
   final String body;
+  final int statusCode;
   final DioExceptionType? errorType;
   final List<RequestOptions> requests = <RequestOptions>[];
 
@@ -31,10 +33,16 @@ class _CapturingAdapter implements HttpClientAdapter {
       throw DioException(
         requestOptions: options,
         type: errorType!,
+        response: errorType == DioExceptionType.badResponse
+            ? Response<dynamic>(
+                requestOptions: options,
+                statusCode: statusCode,
+              )
+            : null,
         message: 'Simulated $errorType',
       );
     }
-    return ResponseBody.fromString(body, 200);
+    return ResponseBody.fromString(body, statusCode);
   }
 
   @override
@@ -116,6 +124,18 @@ void main() {
         'abc123==',
       );
     });
+
+    test('decodes plaintext without :-: separator (e.g. Q01:*:0:*:2:*:0:*:9001234)', () {
+      const noParamPlain = 'Q01:*:0:*:2:*:0:*:9001234';
+      final decoded = QrCodec.decodeInput(noParamPlain);
+      expect(decoded.mode, GeneratorInputMode.plain);
+      expect(decoded.qrType, 'Q01');
+      expect(decoded.gpsFlag, '0');
+      expect(decoded.queryType, '2');
+      expect(decoded.serialId, '9001234');
+      expect(decoded.serialNumber, 9001234);
+      expect(decoded.courseCode, isEmpty);
+    });
   });
 
   group('QrProbeService isolation', () {
@@ -194,6 +214,49 @@ void main() {
       expect(adapter.requests.length, 2);
       expect(result.classification.verdict, QrProbeVerdict.error);
       expect(result.isNetworkError, isTrue);
+    });
+
+    test('returns error verdict without retrying on sendTimeout', () async {
+      final adapter = _CapturingAdapter(
+        errorType: DioExceptionType.sendTimeout,
+      );
+      final result = await QrProbeService.withAdapterForTest(adapter)
+          .probePlaintext(plaintext: samplePlain, offset: 0);
+
+      expect(adapter.requests.length, 1);
+      expect(result.classification.verdict, QrProbeVerdict.error);
+      expect(result.classification.shouldSaveToVault, isFalse);
+      expect(result.isNetworkError, isTrue);
+    });
+
+    test('classifies HTTP 403 and 404 responses as error without saving to vault', () async {
+      for (final status in [403, 404]) {
+        final adapter = _CapturingAdapter(
+          body: '<html>HTTP $status - This version has bug to scan QR code</html>',
+          statusCode: status,
+        );
+        final result = await QrProbeService.withAdapterForTest(adapter)
+            .probePlaintext(plaintext: samplePlain, offset: 0);
+
+        expect(adapter.requests.length, 1);
+        expect(result.classification.verdict, QrProbeVerdict.error);
+        expect(result.classification.shouldSaveToVault, isFalse);
+        expect(result.classification.label, 'HTTP $status');
+        expect(result.httpStatus, status);
+        expect(result.responseBody, contains('HTTP $status'));
+      }
+    });
+
+    test('populates httpStatus when DioException carries a response', () async {
+      final adapter = _CapturingAdapter(
+        errorType: DioExceptionType.badResponse,
+        statusCode: 502,
+      );
+      final result = await QrProbeService.withAdapterForTest(adapter)
+          .probePlaintext(plaintext: samplePlain, offset: 0);
+
+      expect(result.classification.verdict, QrProbeVerdict.error);
+      expect(result.httpStatus, 502);
     });
   });
 }

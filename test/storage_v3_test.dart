@@ -309,6 +309,79 @@ void main() {
       final vaultItems = await StorageService.instance.getQrVaultItems(userEmail: 'alice@1utar.my');
       expect(vaultItems.map((e) => e.serialId).toList(), ['3003']);
     });
+
+    test('getHistory(userEmail: "") returns [] and clearHistory(userEmail: "") preserves other users', () async {
+      await StorageService.instance.insertReceipt(
+        const AttendanceReceipt(
+          userEmail: 'alice@1utar.my',
+          qrType: 'Q01',
+          isSuccess: true,
+          title: 'Alice Record',
+          message: 'UCCD1001',
+          fields: [],
+          rawResponse: 'ok',
+          rawQrData: 'Q01a',
+          scannedAtIso: '2026-12-04T09:00:00.000',
+          source: AttendanceSource.camera,
+        ),
+      );
+      await StorageService.instance.insertReceipt(
+        const AttendanceReceipt(
+          userEmail: '',
+          qrType: 'Q01',
+          isSuccess: true,
+          title: 'Unowned Legacy Record',
+          message: 'UCCD0000',
+          fields: [],
+          rawResponse: 'ok',
+          rawQrData: 'Q01empty',
+          scannedAtIso: '2026-12-04T08:00:00.000',
+          source: AttendanceSource.camera,
+        ),
+      );
+
+      expect(await StorageService.instance.getHistory(userEmail: ''), isEmpty);
+      expect(await StorageService.instance.getHistory(userEmail: '   '), isEmpty);
+      expect((await StorageService.instance.getHistory()).length, 2);
+
+      await StorageService.instance.clearHistory(userEmail: '');
+      final aliceHist = await StorageService.instance.getHistory(userEmail: 'alice@1utar.my');
+      expect(aliceHist.map((r) => r.title).toList(), ['Alice Record']);
+      expect((await StorageService.instance.getHistory()).length, 1);
+    });
+
+    test('concurrent database init and concurrent upsertQrVaultItem calls succeed cleanly', () async {
+      final dbs = await Future.wait([
+        StorageService.instance.database,
+        StorageService.instance.database,
+        StorageService.instance.database,
+      ]);
+      expect(identical(dbs[0], dbs[1]), isTrue);
+      expect(identical(dbs[1], dbs[2]), isTrue);
+
+      await Future.wait([
+        for (var i = 0; i < 6; i++)
+          StorageService.instance.upsertQrVaultItem(
+            QrVaultItem(
+              userEmail: 'alice@1utar.my',
+              qrKey: 'concurrent_key',
+              rawQr: 'Q01:*:c$i',
+              decryptedPayload: 'Q01:*:1:*:2:*:0:*:9001:*:UCCD1001:-:Lecture:-:1:-:2026-12-04 09:00:-:1.0:*:0',
+              qrType: 'Q01',
+              serialId: '9001',
+              courseCode: 'UCCD1001',
+              classType: 'Lecture',
+              qrDatetime: '2026-12-04 09:00',
+              createdAtIso: '2026-12-04T09:00:0$i.000',
+              lastUsedAtIso: '2026-12-04T09:00:0$i.000',
+            ),
+          ),
+      ]);
+
+      final vault = await StorageService.instance.getQrVaultItems(userEmail: 'alice@1utar.my');
+      expect(vault.length, 1);
+      expect(vault.first.serialId, '9001');
+    });
   });
 
   group('AttendanceService.processQrCode vault sync and online-only enforcement', () {

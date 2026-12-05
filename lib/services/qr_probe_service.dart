@@ -74,7 +74,8 @@ class QrProbeService {
         response = await _getProbe(url, clampedTimeout);
       } on DioException catch (firstErr) {
         if (firstErr.type == DioExceptionType.receiveTimeout ||
-            firstErr.type == DioExceptionType.connectionTimeout) {
+            firstErr.type == DioExceptionType.connectionTimeout ||
+            firstErr.type == DioExceptionType.sendTimeout) {
           rethrow;
         }
         await Future<void>.delayed(const Duration(milliseconds: 350));
@@ -82,7 +83,16 @@ class QrProbeService {
       }
       sw.stop();
 
+      final statusCode = response.statusCode ?? 0;
       final body = response.data ?? '';
+      final classification = statusCode >= 400
+          ? QrProbeClassification(
+              verdict: QrProbeVerdict.error,
+              label: 'HTTP ${response.statusCode}',
+              note: '服务端返回异常状态码 (${response.statusCode})，不记入 QR 库。',
+            )
+          : QrCodec.classifyProbeResponse(body);
+
       return QrProbeResult(
         serialId: meta.serialNumber,
         offset: offset,
@@ -94,7 +104,7 @@ class QrProbeService {
         encryptedData: enc,
         ciphertext: itemCipher,
         requestUrl: url,
-        classification: QrCodec.classifyProbeResponse(body),
+        classification: classification,
         httpStatus: response.statusCode,
         durationMs: sw.elapsedMilliseconds,
         responseBody: body,
@@ -120,6 +130,7 @@ class QrProbeService {
           label: isTimeout ? '请求超时' : '请求失败',
           note: isTimeout ? '请求超时，可调大超时或检查网络。' : (e.message ?? '网络异常'),
         ),
+        httpStatus: e.response?.statusCode,
         durationMs: sw.elapsedMilliseconds,
         errorMessage: e.message ?? e.toString(),
         isNetworkError: isTimeout ||

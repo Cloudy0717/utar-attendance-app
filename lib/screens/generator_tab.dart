@@ -115,11 +115,14 @@ class _GeneratorTabState extends State<GeneratorTab> {
 
   List<_GeneratedQrEntry> _generated = const [];
   int _currentIndex = 0;
+  int _sequenceGen = 0;
+  int _vaultLoadGen = 0;
 
   bool _embedLogo = false;
   Uint8List? _customLogoBytes;
 
   bool _galleryBusy = false;
+  bool _logoBusy = false;
   bool _savingPng = false;
   bool _probingSingle = false;
   bool _batchProbing = false;
@@ -210,13 +213,14 @@ class _GeneratorTabState extends State<GeneratorTab> {
   }
 
   Future<void> _reloadVault() async {
+    final gen = ++_vaultLoadGen;
     if (_testItems != null) {
       _refreshInMemoryVault();
       return;
     }
     final email = widget.userEmail.trim();
     if (email.isEmpty) {
-      if (!mounted) return;
+      if (!mounted || gen != _vaultLoadGen) return;
       setState(() {
         _vaultCourses = const [];
         _vaultItems = const [];
@@ -226,6 +230,7 @@ class _GeneratorTabState extends State<GeneratorTab> {
     }
 
     final courses = await StorageService.instance.getDistinctVaultCourses(email);
+    if (!mounted || gen != _vaultLoadGen) return;
     var selected = _selectedCourse;
     if (selected != null && !courses.contains(selected)) {
       selected = null;
@@ -234,7 +239,7 @@ class _GeneratorTabState extends State<GeneratorTab> {
       userEmail: email,
       courseCode: selected,
     );
-    if (!mounted) return;
+    if (!mounted || gen != _vaultLoadGen) return;
     setState(() {
       _selectedCourse = selected;
       _vaultCourses = courses;
@@ -359,6 +364,9 @@ class _GeneratorTabState extends State<GeneratorTab> {
         _parseIsError = false;
         _generated = const [];
         _currentIndex = 0;
+        _sequenceGen++;
+        _probeResults.clear();
+        _probeFilter = _ProbeResultFilter.all;
       });
       return;
     }
@@ -370,6 +378,9 @@ class _GeneratorTabState extends State<GeneratorTab> {
         _datetimeCtrl.text = decoded.qrDatetime;
         _generated = const [];
         _currentIndex = 0;
+        _sequenceGen++;
+        _probeResults.clear();
+        _probeFilter = _ProbeResultFilter.all;
         _parseIsError = false;
         _parseMessage =
             '✅ 已${decoded.mode == GeneratorInputMode.cipher ? '解密并解析' : '解析明文'}：'
@@ -384,6 +395,9 @@ class _GeneratorTabState extends State<GeneratorTab> {
         _base = null;
         _generated = const [];
         _currentIndex = 0;
+        _sequenceGen++;
+        _probeResults.clear();
+        _probeFilter = _ProbeResultFilter.all;
         _parseIsError = true;
         _parseMessage = '✖ ${e.toString().replaceFirst('FormatException: ', '')}';
       });
@@ -433,11 +447,11 @@ class _GeneratorTabState extends State<GeneratorTab> {
 
   Future<void> _scanFromGallery() async {
     if (_galleryBusy) return;
+    setState(() => _galleryBusy = true);
     MobileScannerController? scannerController;
     try {
       final picked = await _imagePicker.pickImage(source: ImageSource.gallery);
       if (picked == null) return;
-      if (mounted) setState(() => _galleryBusy = true);
 
       scannerController = MobileScannerController(
         formats: const [BarcodeFormat.qrCode],
@@ -494,6 +508,7 @@ class _GeneratorTabState extends State<GeneratorTab> {
   }
 
   void _generateSequence() {
+    if (_batchProbing) return;
     final base = _base;
     if (base == null) {
       _showSnack('请先导入基准二维码');
@@ -558,6 +573,7 @@ class _GeneratorTabState extends State<GeneratorTab> {
     setState(() {
       _generated = list;
       _currentIndex = 0;
+      _sequenceGen++;
       _probeResults.clear();
       _probeFilter = _ProbeResultFilter.all;
     });
@@ -565,11 +581,16 @@ class _GeneratorTabState extends State<GeneratorTab> {
   }
 
   Future<void> _pickCustomLogo() async {
+    if (_logoBusy) return;
+    setState(() => _logoBusy = true);
     try {
       final picked = await _imagePicker.pickImage(source: ImageSource.gallery);
       if (picked == null) return;
       final bytes = await picked.readAsBytes();
       if (!mounted || bytes.isEmpty) return;
+      final codec = await ui.instantiateImageCodec(bytes);
+      codec.dispose();
+      if (!mounted) return;
       setState(() {
         _customLogoBytes = bytes;
         _embedLogo = true;
@@ -577,6 +598,8 @@ class _GeneratorTabState extends State<GeneratorTab> {
       _showSnack('已加载自定义中心图片');
     } catch (e) {
       if (mounted) _showSnack('读取中心图片失败: $e');
+    } finally {
+      if (mounted) setState(() => _logoBusy = false);
     }
   }
 
@@ -591,7 +614,12 @@ class _GeneratorTabState extends State<GeneratorTab> {
         return;
       }
       final image = await boundary.toImage(pixelRatio: 3.0);
-      final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
+      final ByteData? byteData;
+      try {
+        byteData = await image.toByteData(format: ui.ImageByteFormat.png);
+      } finally {
+        image.dispose();
+      }
       if (byteData == null) {
         _showSnack('导出 PNG 失败');
         return;
@@ -696,10 +724,11 @@ class _GeneratorTabState extends State<GeneratorTab> {
 
   Future<void> _probeCurrent(_GeneratedQrEntry entry) async {
     if (_probingSingle || _batchProbing) return;
+    final gen = _sequenceGen;
     setState(() => _probingSingle = true);
     try {
       final result = await _executeProbe(entry);
-      if (!mounted) return;
+      if (!mounted || gen != _sequenceGen) return;
       setState(() => _probeResults.insert(0, result));
     } finally {
       if (mounted) setState(() => _probingSingle = false);
@@ -708,25 +737,34 @@ class _GeneratorTabState extends State<GeneratorTab> {
 
   Future<void> _probeBatch() async {
     if (_batchProbing || _probingSingle || _generated.isEmpty) return;
+    final batch = List<_GeneratedQrEntry>.from(_generated);
+    final gen = _sequenceGen;
     setState(() {
       _batchProbing = true;
       _batchDone = 0;
-      _batchTotal = _generated.length;
+      _batchTotal = batch.length;
       _probeResults.clear();
       _probeFilter = _ProbeResultFilter.all;
     });
 
     var consecutiveNetErrors = 0;
     var stoppedEarly = false;
+    var abortedByMutation = false;
     final throttle = widget.probePlaintextForTest != null
         ? Duration.zero
         : const Duration(milliseconds: 400);
 
     try {
-      for (var i = 0; i < _generated.length; i++) {
-        if (!mounted) break;
-        final result = await _executeProbe(_generated[i]);
-        if (!mounted) break;
+      for (var i = 0; i < batch.length; i++) {
+        if (!mounted || gen != _sequenceGen) {
+          abortedByMutation = true;
+          break;
+        }
+        final result = await _executeProbe(batch[i]);
+        if (!mounted || gen != _sequenceGen) {
+          abortedByMutation = true;
+          break;
+        }
         setState(() {
           _probeResults.add(result);
           _batchDone = i + 1;
@@ -737,11 +775,15 @@ class _GeneratorTabState extends State<GeneratorTab> {
           stoppedEarly = true;
           break;
         }
-        if (i < _generated.length - 1 && throttle > Duration.zero) {
+        if (i < batch.length - 1 && throttle > Duration.zero) {
           await Future<void>.delayed(throttle);
+          if (!mounted || gen != _sequenceGen) {
+            abortedByMutation = true;
+            break;
+          }
         }
       }
-      if (mounted) {
+      if (mounted && !abortedByMutation && gen == _sequenceGen) {
         _showSnack(
           stoppedEarly
               ? '连续网络异常，已停止批量校验（完成 $_batchDone / $_batchTotal 条）'
@@ -1226,7 +1268,7 @@ class _GeneratorTabState extends State<GeneratorTab> {
           ),
           const SizedBox(height: 10),
           FilledButton.icon(
-            onPressed: _generateSequence,
+            onPressed: _batchProbing ? null : _generateSequence,
             icon: const Icon(Icons.auto_awesome_rounded),
             label: const Text('生成二维码序列'),
           ),
@@ -1431,7 +1473,7 @@ class _GeneratorTabState extends State<GeneratorTab> {
                 : () => _confirmAndCheckIn(entry),
             style: FilledButton.styleFrom(
               backgroundColor: scheme.secondary,
-              foregroundColor: Colors.white,
+              foregroundColor: const Color(0xFF3E2723),
             ),
             icon: _submittingAttendance
                 ? const SizedBox(
@@ -1439,7 +1481,7 @@ class _GeneratorTabState extends State<GeneratorTab> {
                     height: 16,
                     child: CircularProgressIndicator(
                       strokeWidth: 2,
-                      color: Colors.white,
+                      color: Color(0xFF3E2723),
                     ),
                   )
                 : const Icon(Icons.how_to_reg_rounded, size: 18),
@@ -1493,10 +1535,14 @@ class _GeneratorTabState extends State<GeneratorTab> {
               width: 26,
               height: 26,
               fit: BoxFit.contain,
+              errorBuilder: (_, _, _) => const Icon(
+                Icons.broken_image_outlined,
+                size: 20,
+              ),
             ),
           ),
           TextButton.icon(
-            onPressed: _pickCustomLogo,
+            onPressed: _logoBusy ? null : _pickCustomLogo,
             icon: const Icon(Icons.image_outlined, size: 16),
             label: const Text('自定义图片'),
             style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
@@ -1637,7 +1683,10 @@ class _GeneratorTabState extends State<GeneratorTab> {
                 TextButton(
                   onPressed: _batchProbing
                       ? null
-                      : () => setState(() => _probeResults.clear()),
+                      : () => setState(() {
+                            _probeResults.clear();
+                            _probeFilter = _ProbeResultFilter.all;
+                          }),
                   style: TextButton.styleFrom(
                     visualDensity: VisualDensity.compact,
                   ),
@@ -1764,7 +1813,8 @@ class _GeneratorTabState extends State<GeneratorTab> {
                 onPressed: () {
                   final idx = _generated.indexWhere(
                     (g) =>
-                        g.serialId == r.serialId.toString() &&
+                        ((int.tryParse(g.serialId) == r.serialId) ||
+                            g.serialId == r.serialId.toString()) &&
                         g.offset == r.offset,
                   );
                   if (idx >= 0) {
