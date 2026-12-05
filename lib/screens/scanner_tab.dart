@@ -132,11 +132,7 @@ class _ScannerTabState extends State<ScannerTab> with WidgetsBindingObserver {
         source: source,
       );
       if (!mounted) return;
-      if (result.isOfflineQueued) {
-        await AttendanceResultSheet.showOfflineQueued(context, result.queuedItem!);
-      } else if (result.receipt != null) {
-        await AttendanceResultSheet.showReceipt(context, result.receipt!);
-      }
+      await AttendanceResultSheet.showReceipt(context, result.receipt);
     } catch (e) {
       if (!mounted) return;
       _showSnack(e.toString());
@@ -293,7 +289,7 @@ class _ScannerTabState extends State<ScannerTab> with WidgetsBindingObserver {
           Text(
             widget.returnRawQrOnly
                 ? 'Point at your lecturer\'s QR code or pick a screenshot.'
-                : 'Supports UTAR Q01 (Class), E01 (Event), LQR · Auto-queues when offline.',
+                : 'Supports UTAR Q01 (Class), E01 (Event), LQR',
             textAlign: TextAlign.center,
             style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
           ),
