@@ -1,21 +1,39 @@
+import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
 import '../models/attendance_record.dart';
+import '../models/qr_vault_item.dart';
 
 class StorageService {
   StorageService._();
   static final StorageService instance = StorageService._();
 
   Database? _db;
+  DatabaseFactory? _testFactory;
+  String? _testDbPath;
+
+  static String normalizeEmail(String email) => email.trim().toLowerCase();
+
+  @visibleForTesting
+  void setDatabaseFactoryForTest(DatabaseFactory factory, String path) {
+    _testFactory = factory;
+    _testDbPath = path;
+  }
+
+  @visibleForTesting
+  Future<void> resetForTest() async {
+    await _db?.close();
+    _db = null;
+    _testFactory = null;
+    _testDbPath = null;
+  }
 
   Future<Database> get database async {
     if (_db != null) return _db!;
-    final dbDir = await getDatabasesPath();
-    final dbPath = p.join(dbDir, 'utar_attendance.db');
-    _db = await openDatabase(
-      dbPath,
-      version: 2,
+    final dbPath = _testDbPath ?? p.join(await getDatabasesPath(), 'utar_attendance.db');
+    final options = OpenDatabaseOptions(
+      version: 3,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE offline_queue (
@@ -37,6 +55,7 @@ class StorageService {
         await db.execute('''
           CREATE TABLE attendance_history (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_email TEXT NOT NULL DEFAULT '',
             qr_type TEXT NOT NULL,
             is_success INTEGER NOT NULL,
             title TEXT NOT NULL,
@@ -52,6 +71,8 @@ class StorageService {
             redirect_url TEXT NOT NULL DEFAULT ''
           )
         ''');
+
+        await _createQrVaultTable(db);
       },
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 2) {
@@ -59,9 +80,49 @@ class StorageService {
             "ALTER TABLE attendance_history ADD COLUMN redirect_url TEXT NOT NULL DEFAULT ''",
           );
         }
+        if (oldVersion < 3) {
+          await db.execute(
+            "ALTER TABLE attendance_history ADD COLUMN user_email TEXT NOT NULL DEFAULT ''",
+          );
+          await _createQrVaultTable(db);
+        }
       },
     );
+
+    if (_testFactory != null) {
+      _db = await _testFactory!.openDatabase(dbPath, options: options);
+    } else {
+      _db = await openDatabase(
+        dbPath,
+        version: options.version,
+        onCreate: options.onCreate,
+        onUpgrade: options.onUpgrade,
+      );
+    }
     return _db!;
+  }
+
+  static Future<void> _createQrVaultTable(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS qr_vault (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_email TEXT NOT NULL,
+        qr_key TEXT NOT NULL,
+        raw_qr TEXT NOT NULL,
+        decrypted_payload TEXT NOT NULL,
+        qr_type TEXT NOT NULL,
+        serial_id TEXT NOT NULL DEFAULT '',
+        course_code TEXT NOT NULL DEFAULT '',
+        class_type TEXT NOT NULL DEFAULT '',
+        qr_datetime TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        last_used_at TEXT NOT NULL
+      )
+    ''');
+    await db.execute('''
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_qr_vault_user_key
+      ON qr_vault(user_email, qr_key)
+    ''');
   }
 
   /// Adds an offline attendance item with deduplication so accidental re-scans
@@ -147,14 +208,114 @@ class StorageService {
     return db.insert('attendance_history', receipt.toDbMap());
   }
 
-  Future<List<AttendanceReceipt>> getHistory() async {
+  Future<List<AttendanceReceipt>> getHistory({String? userEmail}) async {
     final db = await database;
-    final rows = await db.query('attendance_history', orderBy: 'id DESC');
+    if (userEmail == null || userEmail.trim().isEmpty) {
+      final rows = await db.query('attendance_history', orderBy: 'id DESC');
+      return rows.map(AttendanceReceipt.fromDbMap).toList();
+    }
+    final normalized = normalizeEmail(userEmail);
+    final rows = await db.query(
+      'attendance_history',
+      where: 'user_email = ?',
+      whereArgs: [normalized],
+      orderBy: 'id DESC',
+    );
     return rows.map(AttendanceReceipt.fromDbMap).toList();
   }
 
-  Future<void> clearHistory() async {
+  Future<void> clearHistory({String? userEmail}) async {
     final db = await database;
-    await db.delete('attendance_history');
+    if (userEmail == null || userEmail.trim().isEmpty) {
+      await db.delete('attendance_history');
+    } else {
+      await db.delete(
+        'attendance_history',
+        where: 'user_email = ?',
+        whereArgs: [normalizeEmail(userEmail)],
+      );
+    }
+  }
+
+  Future<int> upsertQrVaultItem(QrVaultItem item) async {
+    final db = await database;
+    final email = normalizeEmail(item.userEmail);
+    final existing = await db.query(
+      'qr_vault',
+      where: 'user_email = ? AND qr_key = ?',
+      whereArgs: [email, item.qrKey],
+      limit: 1,
+    );
+    if (existing.isEmpty) {
+      final map = item.toDbMap()..['user_email'] = email;
+      return db.insert('qr_vault', map);
+    }
+
+    final row = existing.first;
+    final id = (row['id'] as num).toInt();
+    final oldCourse = (row['course_code'] as String?) ?? '';
+    final oldClassType = (row['class_type'] as String?) ?? '';
+    final oldDatetime = (row['qr_datetime'] as String?) ?? '';
+
+    await db.update(
+      'qr_vault',
+      <String, dynamic>{
+        'raw_qr': item.rawQr,
+        'decrypted_payload': item.decryptedPayload,
+        if (oldCourse.isEmpty && item.courseCode.isNotEmpty) 'course_code': item.courseCode,
+        if (oldClassType.isEmpty && item.classType.isNotEmpty) 'class_type': item.classType,
+        if (oldDatetime.isEmpty && item.qrDatetime.isNotEmpty) 'qr_datetime': item.qrDatetime,
+        'last_used_at': item.lastUsedAtIso,
+      },
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+    return id;
+  }
+
+  Future<List<QrVaultItem>> getQrVaultItems({
+    required String userEmail,
+    String? courseCode,
+  }) async {
+    final db = await database;
+    final email = normalizeEmail(userEmail);
+    final hasCourseFilter = courseCode != null && courseCode.trim().isNotEmpty;
+    final rows = await db.query(
+      'qr_vault',
+      where: hasCourseFilter ? 'user_email = ? AND course_code = ?' : 'user_email = ?',
+      whereArgs: hasCourseFilter ? [email, courseCode.trim()] : [email],
+      orderBy: 'last_used_at DESC, id DESC',
+    );
+    return rows.map(QrVaultItem.fromDbMap).toList();
+  }
+
+  Future<List<String>> getDistinctVaultCourses(String userEmail) async {
+    final db = await database;
+    final email = normalizeEmail(userEmail);
+    final rows = await db.rawQuery(
+      '''
+      SELECT DISTINCT course_code
+      FROM qr_vault
+      WHERE user_email = ? AND course_code != ''
+      ORDER BY course_code ASC
+      ''',
+      [email],
+    );
+    return rows
+        .map((r) => (r['course_code'] as String?) ?? '')
+        .where((c) => c.isNotEmpty)
+        .toList();
+  }
+
+  Future<void> deleteQrVaultItem({
+    required int id,
+    required String userEmail,
+  }) async {
+    final db = await database;
+    await db.delete(
+      'qr_vault',
+      where: 'id = ? AND user_email = ?',
+      whereArgs: [id, normalizeEmail(userEmail)],
+    );
   }
 }
