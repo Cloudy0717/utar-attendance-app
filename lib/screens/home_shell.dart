@@ -1,10 +1,8 @@
 import 'package:flutter/material.dart';
 
 import '../models/user_session.dart';
-import '../services/attendance_service.dart';
 import '../services/auth_service.dart';
 import 'history_tab.dart';
-import 'offline_queue_tab.dart';
 import 'scanner_tab.dart';
 import 'webplugin_screen.dart';
 
@@ -27,23 +25,6 @@ class HomeShell extends StatefulWidget {
 class _HomeShellState extends State<HomeShell> {
   int _tabIndex = 0;
   bool _attendanceTabOpened = false;
-
-  @override
-  void initState() {
-    super.initState();
-    AttendanceService.instance.addListener(_onServiceChanged);
-    AttendanceService.instance.syncOfflineQueue();
-  }
-
-  @override
-  void dispose() {
-    AttendanceService.instance.removeListener(_onServiceChanged);
-    super.dispose();
-  }
-
-  void _onServiceChanged() {
-    if (mounted) setState(() {});
-  }
 
   Future<void> _openWebPluginPortal() async {
     await Navigator.of(context).push(
@@ -175,7 +156,6 @@ class _HomeShellState extends State<HomeShell> {
 
   @override
   Widget build(BuildContext context) {
-    final pendingCount = AttendanceService.instance.pendingCount;
     final modeLabel = widget.session.isScanHiveBeta ? 'ScanHive' : 'WebPlugIn';
 
     return Scaffold(
@@ -250,7 +230,7 @@ class _HomeShellState extends State<HomeShell> {
         index: _tabIndex,
         children: [
           const ScannerTab(),
-          const OfflineQueueTab(),
+          const SizedBox.shrink(),
           const HistoryTab(),
           if (_attendanceTabOpened)
             WebPlugInPortalView(
@@ -267,31 +247,23 @@ class _HomeShellState extends State<HomeShell> {
           _tabIndex = i;
           if (i == 3) _attendanceTabOpened = true;
         }),
-        destinations: [
-          const NavigationDestination(
+        destinations: const [
+          NavigationDestination(
             icon: Icon(Icons.qr_code_scanner_outlined),
             selectedIcon: Icon(Icons.qr_code_scanner_rounded),
             label: 'Scan',
           ),
           NavigationDestination(
-            icon: Badge.count(
-              count: pendingCount,
-              isLabelVisible: pendingCount > 0,
-              child: const Icon(Icons.cloud_upload_outlined),
-            ),
-            selectedIcon: Badge.count(
-              count: pendingCount,
-              isLabelVisible: pendingCount > 0,
-              child: const Icon(Icons.cloud_upload_rounded),
-            ),
-            label: 'Offline',
+            icon: Icon(Icons.qr_code_2_outlined),
+            selectedIcon: Icon(Icons.qr_code_2_rounded),
+            label: 'Generator',
           ),
-          const NavigationDestination(
+          NavigationDestination(
             icon: Icon(Icons.history_outlined),
             selectedIcon: Icon(Icons.history_rounded),
             label: 'History',
           ),
-          const NavigationDestination(
+          NavigationDestination(
             icon: Icon(Icons.fact_check_outlined),
             selectedIcon: Icon(Icons.fact_check_rounded),
             label: 'Attendance',

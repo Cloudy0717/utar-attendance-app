@@ -1,12 +1,16 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'package:utar_attendance_app/models/attendance_record.dart';
+import 'package:utar_attendance_app/models/user_session.dart';
 import 'package:utar_attendance_app/screens/history_tab.dart';
 import 'package:utar_attendance_app/screens/login_screen.dart';
 import 'package:utar_attendance_app/screens/result_dialog.dart';
+import 'package:utar_attendance_app/services/auth_service.dart';
 import 'package:utar_attendance_app/services/location_service.dart';
+import 'package:utar_attendance_app/services/storage_service.dart';
 import 'package:utar_attendance_app/widgets/block_location_selector.dart';
 
 void main() {
@@ -28,7 +32,7 @@ void main() {
     expect(find.text('Please enter your @1utar.my email'), findsOneWidget);
   });
 
-  testWidgets('AttendanceResultSheet renders structured Q01 receipt & offline banner',
+  testWidgets('AttendanceResultSheet renders structured Q01 receipt',
       (WidgetTester tester) async {
     const receipt = AttendanceReceipt(
       qrType: 'Q01',
@@ -56,29 +60,9 @@ void main() {
     expect(find.text('Class Attendance Recorded'), findsOneWidget);
     expect(find.text('UCCD2502'), findsOneWidget);
     expect(find.text('T1'), findsOneWidget);
-
-    const queued = OfflineAttendanceItem(
-      kind: OfflineKind.scanHiveQr,
-      qrType: 'Q01',
-      decryptedQrPayload: 'x:*:1:*:Q01',
-      gpsCoordinates: '3.04:*:101.79',
-      rawQrData: 'Q01raw',
-      webPluginType: 0,
-      webPluginData: '',
-      createdAtIso: '2026-11-30T10:05:00.000',
-      source: AttendanceSource.gallery,
-    );
-
-    await tester.pumpWidget(
-      const MaterialApp(
-        home: Scaffold(
-          body: AttendanceResultSheet(queuedOfflineItem: queued),
-        ),
-      ),
-    );
-
-    expect(find.text('Saved for Offline Resubmit'), findsOneWidget);
-    expect(find.text('3.04, 101.79'), findsOneWidget);
+    expect(find.text('Live Camera'), findsNothing);
+    expect(find.textContaining('Q01 · Live Camera'), findsOneWidget);
+    expect(find.text('Saved for Offline Resubmit'), findsNothing);
   });
 
   testWidgets('BlockLocationSelector switches between live GPS and fixed Blocks',
@@ -227,5 +211,100 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('返回结果（已过滤 HTML）'), findsOneWidget);
     expect(find.text('Attendance Taken!\nCourse: UCCD2123'), findsOneWidget);
+  });
+
+  testWidgets('HistoryTab omits Offline Replayed chip and scopes SQLite history to signed-in user',
+      (WidgetTester tester) async {
+    sqfliteFfiInit();
+    await tester.runAsync(() async {
+      await StorageService.instance.resetForTest();
+      StorageService.instance.setDatabaseFactoryForTest(
+        databaseFactoryFfi,
+        inMemoryDatabasePath,
+      );
+      await StorageService.instance.insertReceipt(
+        const AttendanceReceipt(
+          userEmail: 'alice@1utar.my',
+          qrType: 'Q01',
+          isSuccess: true,
+          title: 'Alice Receipt',
+          message: 'UCCD1001',
+          fields: [],
+          rawResponse: 'ok',
+          rawQrData: 'Q01alice',
+          scannedAtIso: '2026-12-04T09:00:00.000',
+          source: AttendanceSource.camera,
+        ),
+      );
+      await StorageService.instance.insertReceipt(
+        const AttendanceReceipt(
+          userEmail: 'bob@1utar.my',
+          qrType: 'Q01',
+          isSuccess: true,
+          title: 'Bob Receipt',
+          message: 'UCCD2002',
+          fields: [],
+          rawResponse: 'ok',
+          rawQrData: 'Q01bob',
+          scannedAtIso: '2026-12-04T09:05:00.000',
+          source: AttendanceSource.camera,
+        ),
+      );
+    });
+    addTearDown(() async {
+      AuthService.instance.setSessionForTest(null);
+      await tester.runAsync(() => StorageService.instance.resetForTest());
+    });
+
+    // When signed out (null session), HistoryTab must not leak unscoped receipts.
+    AuthService.instance.setSessionForTest(null);
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: Scaffold(body: HistoryTab()),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Offline Replayed'), findsNothing);
+    expect(find.text('All (0)'), findsOneWidget);
+    expect(find.text('Recorded Success'), findsOneWidget);
+    expect(find.text('No Attendance Receipts Yet'), findsOneWidget);
+    expect(find.text('Alice Receipt'), findsNothing);
+    expect(find.text('Bob Receipt'), findsNothing);
+
+    // When signed in as Alice, HistoryTab renders only Alice's receipts.
+    AuthService.instance.setSessionForTest(
+      const UserSession(
+        sessionId: 'sess_alice',
+        email: 'ALICE@1utar.my',
+        firstName: 'Alice',
+        mobileRegion: '60',
+        mobileNumber: '123',
+        communityId: 78,
+        communityTitle: 'UTAR',
+        themeColor: '#1E3A5F',
+        isScanHiveBeta: true,
+        configList: <String, String>{},
+        rawUserJson: <String, dynamic>{},
+      ),
+    );
+
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: Scaffold(body: HistoryTab(key: ValueKey('alice_history'))),
+      ),
+    );
+    await tester.pump();
+    for (var i = 0; i < 50; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 10)),
+      );
+      await tester.pump();
+      if (find.byType(CircularProgressIndicator).evaluate().isEmpty) break;
+    }
+
+    expect(find.text('All (1)'), findsOneWidget);
+    expect(find.text('Alice Receipt'), findsOneWidget);
+    expect(find.text('Bob Receipt'), findsNothing);
   });
 }

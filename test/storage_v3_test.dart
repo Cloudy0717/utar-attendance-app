@@ -1,15 +1,23 @@
 import 'dart:io';
 
+import 'package:connectivity_plus/connectivity_plus.dart';
+import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'package:utar_attendance_app/models/attendance_record.dart';
 import 'package:utar_attendance_app/models/qr_vault_item.dart';
+import 'package:utar_attendance_app/models/user_session.dart';
+import 'package:utar_attendance_app/services/attendance_service.dart';
+import 'package:utar_attendance_app/services/auth_service.dart';
+import 'package:utar_attendance_app/services/qr_codec.dart';
 import 'package:utar_attendance_app/services/storage_service.dart';
 
 void main() {
   setUpAll(() {
+    TestWidgetsFlutterBinding.ensureInitialized();
     sqfliteFfiInit();
   });
 
@@ -300,6 +308,148 @@ void main() {
       expect(id, greaterThan(0));
       final vaultItems = await StorageService.instance.getQrVaultItems(userEmail: 'alice@1utar.my');
       expect(vaultItems.map((e) => e.serialId).toList(), ['3003']);
+    });
+  });
+
+  group('AttendanceService.processQrCode vault sync and online-only enforcement', () {
+    const aliceSession = UserSession(
+      sessionId: 'sess_alice',
+      email: 'Alice@1utar.my ',
+      firstName: 'Alice',
+      mobileRegion: '60',
+      mobileNumber: '123456',
+      communityId: 78,
+      communityTitle: 'UTAR',
+      themeColor: '#1E3A5F',
+      isScanHiveBeta: true,
+      configList: <String, String>{},
+      rawUserJson: <String, dynamic>{},
+    );
+
+    setUp(() {
+      SharedPreferences.setMockInitialValues(<String, Object>{});
+      AuthService.instance.setSessionForTest(aliceSession);
+      AttendanceService.instance.resetForTest();
+    });
+
+    tearDown(() {
+      AuthService.instance.setSessionForTest(null);
+      AttendanceService.instance.resetForTest();
+    });
+
+    test('decrypts both Q01:*:<b64> and Q01<b64>, saves deduplicated vault entry, enriches courseCode, and inserts user-scoped receipt', () async {
+      const q01PlainNoCourse = 'Q01:*:0:*:2:*:0:*:9001234';
+      final b64 = QrCodec.encryptPlaintext(q01PlainNoCourse);
+
+      AttendanceService.instance.connectivityCheckForTest =
+          () async => <ConnectivityResult>[ConnectivityResult.wifi];
+      AttendanceService.instance.scanHiveGetForTest = (_) async =>
+          'Q01:*:u:*:t:*:d:*:x:*:UCCD2502:-:Lecture:-:L1:-:30 Nov 2026 10:00AM:-:2.0:*:0';
+
+      final first = await AttendanceService.instance.processQrCode(
+        rawQr: 'Q01:*:$b64',
+        source: AttendanceSource.camera,
+      );
+      expect(first.receipt.userEmail, 'alice@1utar.my');
+      expect(first.receipt.isSuccess, isTrue);
+
+      final second = await AttendanceService.instance.processQrCode(
+        rawQr: 'Q01$b64',
+        source: AttendanceSource.gallery,
+      );
+      expect(second.receipt.userEmail, 'alice@1utar.my');
+
+      final aliceVault =
+          await StorageService.instance.getQrVaultItems(userEmail: 'alice@1utar.my');
+      expect(aliceVault.length, 1);
+      expect(aliceVault.first.serialId, '9001234');
+      expect(aliceVault.first.courseCode, 'UCCD2502');
+      expect(aliceVault.first.rawQr, 'Q01$b64');
+
+      final aliceHist =
+          await StorageService.instance.getHistory(userEmail: 'alice@1utar.my');
+      expect(aliceHist.length, 2);
+      expect(
+        await StorageService.instance.getHistory(userEmail: 'bob@1utar.my'),
+        isEmpty,
+      );
+
+      // E01 event fallback ('Event (E01)') is enriched to actual Event title from receipt.
+      const e01Plain = 'E01:*:0:*:1:*:0:*:770011';
+      final e01B64 = QrCodec.encryptPlaintext(e01Plain);
+      AttendanceService.instance.scanHiveGetForTest = (_) async =>
+          'E01:*:u:*:t:*:d:*:x:*:FYP Talk:-:09:00 AM:-:11:00 AM:-:DK1:*:0';
+
+      await AttendanceService.instance.processQrCode(
+        rawQr: 'E01$e01B64',
+        source: AttendanceSource.camera,
+      );
+
+      final vaultAfterEvent =
+          await StorageService.instance.getQrVaultItems(userEmail: 'alice@1utar.my');
+      final eventItem =
+          vaultAfterEvent.firstWhere((item) => item.qrType == 'E01');
+      expect(eventItem.courseCode, 'FYP Talk');
+    });
+
+    test('saves valid QR to vault before throwing on offline connectivity or Dio network failure without queuing offline', () async {
+      const plain =
+          'Q01:*:0:*:2:*:0:*:9005555:*:UCCD3003:-:Tutorial:-:1:-:2026-12-04 11:00:-:1.0:*:0';
+      final b64 = QrCodec.encryptPlaintext(plain);
+
+      AttendanceService.instance.connectivityCheckForTest =
+          () async => <ConnectivityResult>[ConnectivityResult.none];
+
+      await expectLater(
+        AttendanceService.instance.processQrCode(
+          rawQr: 'Q01:*:$b64',
+          source: AttendanceSource.camera,
+        ),
+        throwsA(
+          isA<AttendanceFlowException>().having(
+            (e) => e.message,
+            'message',
+            contains('No internet connection'),
+          ),
+        ),
+      );
+
+      final vault =
+          await StorageService.instance.getQrVaultItems(userEmail: 'alice@1utar.my');
+      expect(vault.length, 1);
+      expect(vault.first.serialId, '9005555');
+      expect(vault.first.courseCode, 'UCCD3003');
+
+      AttendanceService.instance.connectivityCheckForTest =
+          () async => <ConnectivityResult>[ConnectivityResult.wifi];
+      AttendanceService.instance.scanHiveGetForTest = (url) async {
+        throw DioException(
+          requestOptions: RequestOptions(path: url),
+          type: DioExceptionType.receiveTimeout,
+        );
+      };
+
+      await expectLater(
+        AttendanceService.instance.processQrCode(
+          rawQr: 'Q01$b64',
+          source: AttendanceSource.gallery,
+        ),
+        throwsA(
+          isA<AttendanceFlowException>().having(
+            (e) => e.message,
+            'message',
+            contains('Network timeout'),
+          ),
+        ),
+      );
+
+      final db = await StorageService.instance.database;
+      final offlineRows = await db.query('offline_queue');
+      expect(offlineRows, isEmpty);
+      expect(
+        await StorageService.instance.getHistory(userEmail: 'alice@1utar.my'),
+        isEmpty,
+      );
     });
   });
 }

@@ -3,11 +3,12 @@ import 'package:intl/intl.dart';
 
 import '../models/attendance_record.dart';
 import '../services/attendance_service.dart';
+import '../services/auth_service.dart';
 import '../services/qr_parser.dart';
 import '../services/storage_service.dart';
 import 'result_dialog.dart';
 
-enum _HistoryFilter { all, success, offlineOnly }
+enum _HistoryFilter { all, success }
 
 class HistoryTab extends StatefulWidget {
   const HistoryTab({super.key, this.initialReceipts});
@@ -46,7 +47,10 @@ class _HistoryTabState extends State<HistoryTab> {
 
   Future<void> _reload() async {
     if (widget.initialReceipts != null) return;
-    final rows = await StorageService.instance.getHistory();
+    final email = AuthService.instance.currentSession?.email.trim() ?? '';
+    final rows = email.isEmpty
+        ? const <AttendanceReceipt>[]
+        : await StorageService.instance.getHistory(userEmail: email);
     if (!mounted) return;
     setState(() {
       _all = rows;
@@ -58,9 +62,6 @@ class _HistoryTabState extends State<HistoryTab> {
     final q = _search.trim().toLowerCase();
     return _all.where((r) {
       if (_filter == _HistoryFilter.success && !r.isSuccess) return false;
-      if (_filter == _HistoryFilter.offlineOnly && !r.wasOfflineSubmission) {
-        return false;
-      }
       if (q.isEmpty) return true;
       final hay = [
         r.title,
@@ -185,13 +186,6 @@ class _HistoryTabState extends State<HistoryTab> {
                       selected: _filter == _HistoryFilter.success,
                       onSelected: (_) =>
                           setState(() => _filter = _HistoryFilter.success),
-                    ),
-                    const SizedBox(width: 8),
-                    FilterChip(
-                      label: const Text('Offline Replayed'),
-                      selected: _filter == _HistoryFilter.offlineOnly,
-                      onSelected: (_) =>
-                          setState(() => _filter = _HistoryFilter.offlineOnly),
                     ),
                   ],
                 ),

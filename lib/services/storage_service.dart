@@ -125,84 +125,6 @@ class StorageService {
     ''');
   }
 
-  /// Adds an offline attendance item with deduplication so accidental re-scans
-  /// of the same QR / WebPlugin payload never create duplicate queue rows.
-  Future<int> enqueueOffline(OfflineAttendanceItem item) async {
-    final db = await database;
-    final existing = await db.query(
-      'offline_queue',
-      where: 'kind = ? AND raw_qr_data = ? AND webplugin_type = ? AND webplugin_data = ?',
-      whereArgs: [
-        item.kind.name,
-        item.rawQrData,
-        item.webPluginType,
-        item.webPluginData,
-      ],
-      limit: 1,
-    );
-    if (existing.isNotEmpty) {
-      return (existing.first['id'] as num).toInt();
-    }
-    return db.insert('offline_queue', item.toDbMap());
-  }
-
-  /// Mirrors WebView `FIELDTYPE_STORE_ATTENDANCE_RECORD` (Type 14):
-  /// stores or replaces a pending WebPlugin offline payload keyed by `webPluginType`.
-  Future<void> upsertWebPluginOffline({
-    required int webPluginType,
-    required String data,
-  }) async {
-    final db = await database;
-    await db.delete(
-      'offline_queue',
-      where: 'kind = ? AND webplugin_type = ?',
-      whereArgs: [OfflineKind.webPlugin.name, webPluginType],
-    );
-    await db.insert(
-      'offline_queue',
-      OfflineAttendanceItem(
-        kind: OfflineKind.webPlugin,
-        qrType: 'WEB_$webPluginType',
-        decryptedQrPayload: '',
-        gpsCoordinates: '0:*:0',
-        rawQrData: data,
-        webPluginType: webPluginType,
-        webPluginData: data,
-        createdAtIso: DateTime.now().toIso8601String(),
-        source: AttendanceSource.webPlugin,
-      ).toDbMap(),
-    );
-  }
-
-  /// Mirrors WebView `FIELDTYPE_CLEAR_ATTENDANCE_RECORD` (Type 15).
-  Future<void> clearWebPluginOffline(int webPluginType) async {
-    final db = await database;
-    await db.delete(
-      'offline_queue',
-      where: 'kind = ? AND webplugin_type = ?',
-      whereArgs: [OfflineKind.webPlugin.name, webPluginType],
-    );
-  }
-
-  Future<List<OfflineAttendanceItem>> getOfflineQueue() async {
-    final db = await database;
-    final rows = await db.query('offline_queue', orderBy: 'id ASC');
-    return rows.map(OfflineAttendanceItem.fromDbMap).toList();
-  }
-
-  Future<void> removeOfflineItem(int id) async {
-    final db = await database;
-    await db.delete('offline_queue', where: 'id = ?', whereArgs: [id]);
-  }
-
-  Future<void> markOfflineRetryFailed(int id, String errorMsg) async {
-    final db = await database;
-    await db.rawUpdate(
-      'UPDATE offline_queue SET retry_count = retry_count + 1, last_error = ? WHERE id = ?',
-      [errorMsg, id],
-    );
-  }
-
   Future<int> insertReceipt(AttendanceReceipt receipt) async {
     final db = await database;
     return db.insert('attendance_history', receipt.toDbMap());
@@ -256,13 +178,18 @@ class StorageService {
     final oldCourse = (row['course_code'] as String?) ?? '';
     final oldClassType = (row['class_type'] as String?) ?? '';
     final oldDatetime = (row['qr_datetime'] as String?) ?? '';
+    const fallbackCourses = <String>{'Event (E01)', 'Location (LQR)'};
+    final canUpgradeCourse = item.courseCode.isNotEmpty &&
+        (oldCourse.isEmpty ||
+            (fallbackCourses.contains(oldCourse) &&
+                !fallbackCourses.contains(item.courseCode)));
 
     await db.update(
       'qr_vault',
       <String, dynamic>{
         'raw_qr': item.rawQr,
         'decrypted_payload': item.decryptedPayload,
-        if (oldCourse.isEmpty && item.courseCode.isNotEmpty) 'course_code': item.courseCode,
+        if (canUpgradeCourse) 'course_code': item.courseCode,
         if (oldClassType.isEmpty && item.classType.isNotEmpty) 'class_type': item.classType,
         if (oldDatetime.isEmpty && item.qrDatetime.isNotEmpty) 'qr_datetime': item.qrDatetime,
         'last_used_at': item.lastUsedAtIso,
