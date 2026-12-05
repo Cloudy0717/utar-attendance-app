@@ -40,6 +40,20 @@ class QrParser {
     return HiHiveConstants.allowedQrTypes.contains(prefix);
   }
 
+  /// Extracts the Base64 ciphertext after `E01`/`LQR`/`Q01`, tolerating an
+  /// optional `:*:` delimiter (e.g. both `Q01<b64>` and `Q01:*:<b64>`).
+  static String extractEncryptedBody(String rawQr) {
+    final trimmed = rawQr.trim();
+    var body = isSupportedPrefix(trimmed) ? trimmed.substring(3) : trimmed;
+    if (body.startsWith(HiHiveConstants.scanHiveSeparator)) {
+      body = body.substring(HiHiveConstants.scanHiveSeparator.length);
+    } else if (trimmed.contains(HiHiveConstants.scanHiveSeparator)) {
+      final idx = trimmed.indexOf(HiHiveConstants.scanHiveSeparator);
+      body = trimmed.substring(idx + HiHiveConstants.scanHiveSeparator.length);
+    }
+    return body.trim();
+  }
+
   /// Splits already-decrypted QR payload (`parts = decrypted.split(':*:')`).
   static DecryptedQrData parseDecryptedPayload({
     required String rawQr,
