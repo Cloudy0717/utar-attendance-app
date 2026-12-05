@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../models/user_session.dart';
 import '../services/auth_service.dart';
+import 'generator_tab.dart';
 import 'history_tab.dart';
 import 'scanner_tab.dart';
 import 'webplugin_screen.dart';
@@ -230,7 +231,7 @@ class _HomeShellState extends State<HomeShell> {
         index: _tabIndex,
         children: [
           const ScannerTab(),
-          const SizedBox.shrink(),
+          GeneratorTab(userEmail: widget.session.email),
           const HistoryTab(),
           if (_attendanceTabOpened)
             WebPlugInPortalView(
