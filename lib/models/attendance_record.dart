@@ -24,6 +24,7 @@ class AttendanceField {
 class AttendanceReceipt {
   const AttendanceReceipt({
     this.id,
+    this.userEmail = '',
     required this.qrType,
     required this.isSuccess,
     required this.title,
@@ -40,6 +41,7 @@ class AttendanceReceipt {
   });
 
   final int? id;
+  final String userEmail;
   final String qrType;
   final bool isSuccess;
   final String title;
@@ -56,6 +58,7 @@ class AttendanceReceipt {
 
   Map<String, dynamic> toDbMap() => <String, dynamic>{
         if (id != null) 'id': id,
+        'user_email': userEmail.trim().toLowerCase(),
         'qr_type': qrType,
         'is_success': isSuccess ? 1 : 0,
         'title': title,
@@ -80,6 +83,7 @@ class AttendanceReceipt {
     );
     return AttendanceReceipt(
       id: (map['id'] as num?)?.toInt(),
+      userEmail: (map['user_email'] as String?) ?? '',
       qrType: (map['qr_type'] as String?) ?? '',
       isSuccess: ((map['is_success'] as num?)?.toInt() ?? 0) == 1,
       title: (map['title'] as String?) ?? '',

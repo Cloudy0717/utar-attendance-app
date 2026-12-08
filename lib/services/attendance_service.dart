@@ -8,12 +8,14 @@ import 'package:geolocator/geolocator.dart';
 
 import '../core/constants.dart';
 import '../models/attendance_record.dart';
+import '../models/qr_vault_item.dart';
 import '../models/user_session.dart';
 import 'api_client.dart';
 import 'auth_service.dart';
 import 'crypto_service.dart';
 import 'device_service.dart';
 import 'location_service.dart';
+import 'qr_codec.dart';
 import 'qr_parser.dart';
 import 'storage_service.dart';
 
@@ -27,72 +29,35 @@ class AttendanceFlowException implements Exception {
 }
 
 class AttendanceSubmissionResult {
-  const AttendanceSubmissionResult._({
-    this.receipt,
-    this.queuedItem,
-  });
+  const AttendanceSubmissionResult._({required this.receipt});
 
   factory AttendanceSubmissionResult.submitted(AttendanceReceipt receipt) =>
       AttendanceSubmissionResult._(receipt: receipt);
 
-  factory AttendanceSubmissionResult.queuedOffline(OfflineAttendanceItem item) =>
-      AttendanceSubmissionResult._(queuedItem: item);
-
-  final AttendanceReceipt? receipt;
-  final OfflineAttendanceItem? queuedItem;
-
-  bool get isOfflineQueued => queuedItem != null;
-}
-
-class SyncSummary {
-  const SyncSummary({
-    required this.attempted,
-    required this.succeeded,
-    required this.failed,
-  });
-
-  final int attempted;
-  final int succeeded;
-  final int failed;
+  final AttendanceReceipt receipt;
 }
 
 class AttendanceService extends ChangeNotifier {
   AttendanceService._();
   static final AttendanceService instance = AttendanceService._();
 
-  StreamSubscription<List<ConnectivityResult>>? _connectivitySub;
-  bool _isSyncing = false;
-  int _pendingCount = 0;
+  @visibleForTesting
+  Future<List<ConnectivityResult>> Function()? connectivityCheckForTest;
 
-  bool get isSyncing => _isSyncing;
-  int get pendingCount => _pendingCount;
+  @visibleForTesting
+  Future<String> Function(String url)? scanHiveGetForTest;
 
-  Future<void> initAutoSync() async {
-    await refreshPendingCount();
-    _connectivitySub ??= Connectivity().onConnectivityChanged.listen((results) {
-      final hasNetwork = results.any((r) => r != ConnectivityResult.none);
-      if (hasNetwork && _pendingCount > 0) {
-        syncOfflineQueue();
-      }
-    });
-  }
-
-  @override
-  void dispose() {
-    _connectivitySub?.cancel();
-    super.dispose();
-  }
-
-  Future<void> refreshPendingCount() async {
-    final items = await StorageService.instance.getOfflineQueue();
-    _pendingCount = items.length;
-    notifyListeners();
+  @visibleForTesting
+  void resetForTest() {
+    connectivityCheckForTest = null;
+    scanHiveGetForTest = null;
   }
 
   /// Processes a scanned or gallery-decoded QR code end-to-end:
-  /// 1. Validates prefix (`E01`, `LQR`, `Q01`) & AES decrypts payload.
-  /// 2. Resolves selected fixed Block coordinates or acquires real device GPS if required (`parts[1] == '1'`).
-  /// 3. Submits encrypted attendance request if online; queues locally if offline or timed out.
+  /// 1. Validates prefix (`E01`, `LQR`, `Q01`) & AES decrypts payload (supporting both `Q01:*:<b64>` and `Q01<b64>`).
+  /// 2. Saves decrypted QR entry to the current user's QR vault.
+  /// 3. Resolves selected fixed Block coordinates or acquires real device GPS if required (`parts[1] == '1'`).
+  /// 4. Submits encrypted attendance request online, records the per-user receipt, and enriches vault course metadata.
   Future<AttendanceSubmissionResult> processQrCode({
     required String rawQr,
     required AttendanceSource source,
@@ -112,8 +77,9 @@ class AttendanceService extends ChangeNotifier {
 
     String decrypted;
     try {
+      final cipherBody = QrParser.extractEncryptedBody(trimmed);
       decrypted = await CryptoService.aesDecrypt(
-        trimmed.substring(3),
+        cipherBody,
         HiHiveConstants.scanHiveAesKey,
       );
     } catch (e) {
@@ -125,6 +91,8 @@ class AttendanceService extends ChangeNotifier {
       decryptedPayload: decrypted,
     );
 
+    await _saveScannedQrToVault(email: session.email, parsed: parsed);
+
     double? lat;
     double? lng;
     var gpsCoords = '0${HiHiveConstants.scanHiveSeparator}0';
@@ -135,15 +103,12 @@ class AttendanceService extends ChangeNotifier {
       gpsCoords = resolved.scanHiveGpsCoords;
     }
 
-    final connectivity = await Connectivity().checkConnectivity();
-    final hasNetwork = connectivity.any((r) => r != ConnectivityResult.none);
-
-    if (!hasNetwork) {
-      return _enqueueScanHiveOffline(
-        parsed: parsed,
-        gpsCoords: gpsCoords,
-        source: source,
-        errorReason: 'No internet connection (queued automatically)',
+    final connectivity = connectivityCheckForTest != null
+        ? await connectivityCheckForTest!()
+        : await Connectivity().checkConnectivity();
+    if (!connectivity.any((r) => r != ConnectivityResult.none)) {
+      throw AttendanceFlowException(
+        'No internet connection. Please reconnect and scan again.',
       );
     }
 
@@ -158,62 +123,78 @@ class AttendanceService extends ChangeNotifier {
         longitude: lng,
       );
       await StorageService.instance.insertReceipt(receipt);
+      await _enrichVaultCourseFromReceipt(
+        email: session.email,
+        parsed: parsed,
+        receipt: receipt,
+      );
       notifyListeners();
       return AttendanceSubmissionResult.submitted(receipt);
     } on DioException catch (e) {
       if (_isNetworkFailure(e)) {
-        return _enqueueScanHiveOffline(
-          parsed: parsed,
-          gpsCoords: gpsCoords,
-          source: source,
-          errorReason: _friendlyDioError(e),
-        );
+        throw AttendanceFlowException(_friendlyDioError(e));
       }
       rethrow;
     } on SocketException catch (e) {
-      return _enqueueScanHiveOffline(
-        parsed: parsed,
-        gpsCoords: gpsCoords,
-        source: source,
-        errorReason: e.message,
-      );
+      throw AttendanceFlowException('Network error: ${e.message}');
     }
   }
 
-  Future<AttendanceSubmissionResult> _enqueueScanHiveOffline({
+  Future<void> _saveScannedQrToVault({
+    required String email,
     required DecryptedQrData parsed,
-    required String gpsCoords,
-    required AttendanceSource source,
-    required String errorReason,
   }) async {
-    final item = OfflineAttendanceItem(
-      kind: OfflineKind.scanHiveQr,
-      qrType: parsed.queryType,
-      decryptedQrPayload: parsed.decryptedPayload,
-      gpsCoordinates: gpsCoords,
-      rawQrData: parsed.rawQr,
-      webPluginType: 0,
-      webPluginData: '',
-      createdAtIso: DateTime.now().toIso8601String(),
-      source: source,
-      lastError: errorReason,
+    final meta = QrCodec.parsePlaintext(parsed.decryptedPayload);
+    final nowIso = DateTime.now().toIso8601String();
+    final fallbackCourse = parsed.prefixType == 'E01'
+        ? 'Event (E01)'
+        : (parsed.prefixType == 'LQR' ? 'Location (LQR)' : '');
+    await StorageService.instance.upsertQrVaultItem(
+      QrVaultItem(
+        userEmail: StorageService.normalizeEmail(email),
+        qrKey: QrCodec.buildCanonicalQrKey(parsed.decryptedPayload, parsed.rawQr),
+        rawQr: parsed.rawQr,
+        decryptedPayload: parsed.decryptedPayload,
+        qrType: parsed.prefixType,
+        serialId: meta.serialId,
+        courseCode: meta.courseCode.isNotEmpty ? meta.courseCode : fallbackCourse,
+        classType: meta.classType,
+        qrDatetime: meta.qrDatetime,
+        createdAtIso: nowIso,
+        lastUsedAtIso: nowIso,
+      ),
     );
-    final id = await StorageService.instance.enqueueOffline(item);
-    await refreshPendingCount();
-    final saved = OfflineAttendanceItem(
-      id: id,
-      kind: item.kind,
-      qrType: item.qrType,
-      decryptedQrPayload: item.decryptedQrPayload,
-      gpsCoordinates: item.gpsCoordinates,
-      rawQrData: item.rawQrData,
-      webPluginType: item.webPluginType,
-      webPluginData: item.webPluginData,
-      createdAtIso: item.createdAtIso,
-      source: item.source,
-      lastError: item.lastError,
+    notifyListeners();
+  }
+
+  Future<void> _enrichVaultCourseFromReceipt({
+    required String email,
+    required DecryptedQrData parsed,
+    required AttendanceReceipt receipt,
+  }) async {
+    final courseFromReceipt = receipt.fields
+        .where((f) => f.label == 'Course Code' || f.label == 'Event')
+        .map((f) => QrParser.stripHtml(f.value).trim())
+        .firstWhere((v) => v.isNotEmpty, orElse: () => '');
+    if (courseFromReceipt.isEmpty) return;
+
+    final meta = QrCodec.parsePlaintext(parsed.decryptedPayload);
+    final nowIso = DateTime.now().toIso8601String();
+    await StorageService.instance.upsertQrVaultItem(
+      QrVaultItem(
+        userEmail: StorageService.normalizeEmail(email),
+        qrKey: QrCodec.buildCanonicalQrKey(parsed.decryptedPayload, parsed.rawQr),
+        rawQr: parsed.rawQr,
+        decryptedPayload: parsed.decryptedPayload,
+        qrType: parsed.prefixType,
+        serialId: meta.serialId,
+        courseCode: courseFromReceipt,
+        classType: meta.classType,
+        qrDatetime: meta.qrDatetime,
+        createdAtIso: nowIso,
+        lastUsedAtIso: nowIso,
+      ),
     );
-    return AttendanceSubmissionResult.queuedOffline(saved);
   }
 
   Future<AttendanceReceipt> _submitScanHiveOnline({
@@ -224,7 +205,6 @@ class AttendanceService extends ChangeNotifier {
     required AttendanceSource source,
     double? latitude,
     double? longitude,
-    bool wasOfflineSubmission = false,
   }) async {
     final device = await DeviceService.instance.getDeviceInfo();
     final tokenPair = CryptoService.retrieveToken(
@@ -247,20 +227,36 @@ class AttendanceService extends ChangeNotifier {
       encryptedData: encryptedData,
     );
 
-    final response = await ApiClient.instance.getScanHiveQr(url);
-    final body = response.data ?? '';
+    final body = scanHiveGetForTest != null
+        ? await scanHiveGetForTest!(url)
+        : (await ApiClient.instance.getScanHiveQr(url)).data ?? '';
     if (body.trim().isEmpty) {
       throw AttendanceFlowException('Server returned an empty attendance response.');
     }
 
-    return QrParser.parseServerResponse(
+    final parsedReceipt = QrParser.parseServerResponse(
       rawResponse: body,
       fallbackQrType: parsed.prefixType,
       rawQrData: parsed.rawQr,
       source: source,
       latitude: latitude,
       longitude: longitude,
-      wasOfflineSubmission: wasOfflineSubmission,
+    );
+    return AttendanceReceipt(
+      userEmail: StorageService.normalizeEmail(session.email),
+      qrType: parsedReceipt.qrType,
+      isSuccess: parsedReceipt.isSuccess,
+      title: parsedReceipt.title,
+      message: parsedReceipt.message,
+      fields: parsedReceipt.fields,
+      rawResponse: parsedReceipt.rawResponse,
+      rawQrData: parsedReceipt.rawQrData,
+      scannedAtIso: parsedReceipt.scannedAtIso,
+      source: parsedReceipt.source,
+      latitude: parsedReceipt.latitude,
+      longitude: parsedReceipt.longitude,
+      wasOfflineSubmission: parsedReceipt.wasOfflineSubmission,
+      redirectUrl: parsedReceipt.redirectUrl,
     );
   }
 
@@ -275,92 +271,6 @@ class AttendanceService extends ChangeNotifier {
         .replaceFirst('#USERID#', Uri.encodeComponent(email))
         .replaceFirst('#TOKEN#', Uri.encodeComponent(token))
         .replaceFirst('#ENCRYPTED#', Uri.encodeComponent(encryptedData));
-  }
-
-  /// Replays all queued offline attendance items when internet returns
-  /// or when the student taps "Sync Now".
-  Future<SyncSummary> syncOfflineQueue() async {
-    if (_isSyncing) {
-      return const SyncSummary(attempted: 0, succeeded: 0, failed: 0);
-    }
-
-    final session = AuthService.instance.currentSession ??
-        await AuthService.instance.restoreSession();
-    if (session == null) {
-      return const SyncSummary(attempted: 0, succeeded: 0, failed: 0);
-    }
-
-    final connectivity = await Connectivity().checkConnectivity();
-    if (!connectivity.any((r) => r != ConnectivityResult.none)) {
-      return const SyncSummary(attempted: 0, succeeded: 0, failed: 0);
-    }
-
-    _isSyncing = true;
-    notifyListeners();
-
-    var attempted = 0;
-    var succeeded = 0;
-    var failed = 0;
-
-    try {
-      final items = await StorageService.instance.getOfflineQueue();
-      for (final item in items) {
-        final itemId = item.id;
-        if (itemId == null) continue;
-        attempted++;
-        try {
-          if (item.kind == OfflineKind.webPlugin) {
-            final url =
-                '${HiHiveConstants.webPlugInBaseUrl}?type=${item.webPluginType}&data=${Uri.encodeComponent(item.webPluginData)}';
-            final resp = await ApiClient.instance.getWebPlugin(url);
-            final body = resp.data ?? '';
-            final receipt = QrParser.parseServerResponse(
-              rawResponse: body,
-              fallbackQrType: item.qrType,
-              rawQrData: item.rawQrData,
-              source: AttendanceSource.offlineReplay,
-              wasOfflineSubmission: true,
-            );
-            await StorageService.instance.insertReceipt(receipt);
-            await StorageService.instance.removeOfflineItem(itemId);
-            succeeded++;
-          } else {
-            final parsed = QrParser.parseDecryptedPayload(
-              rawQr: item.rawQrData,
-              decryptedPayload: item.decryptedQrPayload,
-            );
-            final coordsParts = item.gpsCoordinates.split(HiHiveConstants.scanHiveSeparator);
-            final lat = coordsParts.length >= 2 ? double.tryParse(coordsParts[0]) : null;
-            final lng = coordsParts.length >= 2 ? double.tryParse(coordsParts[1]) : null;
-
-            final receipt = await _submitScanHiveOnline(
-              session: session,
-              parsed: parsed,
-              gpsCoords: item.gpsCoordinates,
-              networkMode: HiHiveConstants.networkOffline,
-              source: AttendanceSource.offlineReplay,
-              latitude: (lat != null && lat != 0) ? lat : null,
-              longitude: (lng != null && lng != 0) ? lng : null,
-              wasOfflineSubmission: true,
-            );
-            await StorageService.instance.insertReceipt(receipt);
-            await StorageService.instance.removeOfflineItem(itemId);
-            succeeded++;
-          }
-        } catch (e) {
-          failed++;
-          await StorageService.instance.markOfflineRetryFailed(
-            itemId,
-            e.toString(),
-          );
-        }
-      }
-    } finally {
-      _isSyncing = false;
-      await refreshPendingCount();
-    }
-
-    return SyncSummary(attempted: attempted, succeeded: succeeded, failed: failed);
   }
 
   /// Checks or warms up real device GPS coordinates (without throwing on UI).
@@ -477,9 +387,9 @@ class AttendanceService extends ChangeNotifier {
       case DioExceptionType.connectionTimeout:
       case DioExceptionType.sendTimeout:
       case DioExceptionType.receiveTimeout:
-        return 'Weak network timeout (queued offline)';
+        return 'Network timeout. Please check your connection and scan again.';
       case DioExceptionType.connectionError:
-        return 'Connection lost (queued offline)';
+        return 'Connection lost. Please check your connection and scan again.';
       default:
         return e.message ?? 'Network error';
     }

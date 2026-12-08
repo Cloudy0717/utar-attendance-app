@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../core/constants.dart';
@@ -28,6 +29,11 @@ class AuthService {
 
   UserSession? _currentSession;
   UserSession? get currentSession => _currentSession;
+
+  @visibleForTesting
+  void setSessionForTest(UserSession? session) {
+    _currentSession = session;
+  }
 
   Future<UserSession?> restoreSession() async {
     if (_currentSession != null) return _currentSession;
