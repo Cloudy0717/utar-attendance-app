@@ -7,7 +7,7 @@ import '../services/auth_service.dart';
 import '../services/webplugin_bridge.dart';
 import 'scanner_tab.dart';
 
-/// Embeddable portal widget used both for the direct "Official Record (Hive Store -> Image 3)"
+/// Embeddable portal widget used both for the Hive Store portal (Attendance & Leave)
 /// bottom navigation tab and for pushed WebPlugIn/confirmation pages.
 class WebPlugInPortalView extends StatefulWidget {
   const WebPlugInPortalView({
@@ -15,22 +15,28 @@ class WebPlugInPortalView extends StatefulWidget {
     required this.session,
     this.initialUrl,
     this.autoOpenQrRecord = false,
+    this.headerTitle,
     this.onTitleChanged,
     this.onRequestExit,
+    this.disableWebViewForTest = false,
   });
 
   final UserSession session;
   final String? initialUrl;
   final bool autoOpenQrRecord;
+  final String? headerTitle;
   final ValueChanged<String>? onTitleChanged;
   final VoidCallback? onRequestExit;
+
+  @visibleForTesting
+  final bool disableWebViewForTest;
 
   @override
   State<WebPlugInPortalView> createState() => _WebPlugInPortalViewState();
 }
 
 class _WebPlugInPortalViewState extends State<WebPlugInPortalView> {
-  late final WebViewController _controller;
+  WebViewController? _controller;
   late WebPluginBridge _bridge;
 
   int _progress = 0;
@@ -46,6 +52,11 @@ class _WebPlugInPortalViewState extends State<WebPlugInPortalView> {
   @override
   void initState() {
     super.initState();
+    if (widget.disableWebViewForTest) {
+      _loadingUrl = false;
+      _progress = 100;
+      return;
+    }
     _controller = WebViewController()
       ..setJavaScriptMode(JavaScriptMode.unrestricted);
     _initPortal();
@@ -85,16 +96,19 @@ class _WebPlugInPortalViewState extends State<WebPlugInPortalView> {
       _autoClickedQrRecord = false;
     });
 
+    final controller = _controller;
+    if (controller == null) return;
+
     try {
       final activeSession =
           AuthService.instance.currentSession ?? widget.session;
       _bridge = WebPluginBridge(
-        controller: _controller,
+        controller: controller,
         session: activeSession,
         onTitleChanged: widget.onTitleChanged,
         onGoBack: () async {
-          if (await _controller.canGoBack()) {
-            await _controller.goBack();
+          if (await controller.canGoBack()) {
+            await controller.goBack();
           } else {
             widget.onRequestExit?.call();
           }
@@ -129,26 +143,26 @@ class _WebPlugInPortalViewState extends State<WebPlugInPortalView> {
       );
 
       await _bridge.syncCookiesToWebView();
-      await _controller.addJavaScriptChannel(
+      await controller.addJavaScriptChannel(
         'ReactNativeWebViewBridge',
         onMessageReceived: (JavaScriptMessage message) {
           _bridge.handleJsMessage(message.message);
         },
       );
-      await _controller.setNavigationDelegate(
+      await controller.setNavigationDelegate(
         NavigationDelegate(
           onProgress: (p) {
             if (mounted) setState(() => _progress = p);
             if (p >= 5 && p <= 95) {
-              _controller.runJavaScript(WebPluginBridge.jsShim);
+              controller.runJavaScript(WebPluginBridge.jsShim);
             }
           },
           onPageStarted: (_) async {
-            await _controller.runJavaScript(WebPluginBridge.jsShim);
+            await controller.runJavaScript(WebPluginBridge.jsShim);
           },
           onPageFinished: (_) async {
-            await _controller.runJavaScript(WebPluginBridge.jsShim);
-            final back = await _controller.canGoBack();
+            await controller.runJavaScript(WebPluginBridge.jsShim);
+            final back = await controller.canGoBack();
             if (mounted) setState(() => _canGoBack = back);
             if (widget.autoOpenQrRecord && !_autoClickedQrRecord) {
               _scheduleAutoOpenQrRecord(_autoOpenGen);
@@ -167,7 +181,7 @@ class _WebPlugInPortalViewState extends State<WebPlugInPortalView> {
       if (!mounted) return;
       _autoOpenGen++;
       setState(() => _loadingUrl = false);
-      await _controller.loadRequest(Uri.parse(url));
+      await controller.loadRequest(Uri.parse(url));
     } catch (e) {
       if (mounted) {
         setState(() {
@@ -180,7 +194,8 @@ class _WebPlugInPortalViewState extends State<WebPlugInPortalView> {
 
   /// Reloads the portal cleanly on Refresh without racing cached scripts or stale auth tokens.
   Future<void> _refreshPortal() async {
-    if (_isRefreshing || _loadingUrl) return;
+    final controller = _controller;
+    if (controller == null || _isRefreshing || _loadingUrl) return;
     setState(() {
       _isRefreshing = true;
       _errorMsg = null;
@@ -191,12 +206,12 @@ class _WebPlugInPortalViewState extends State<WebPlugInPortalView> {
 
     try {
       _bridge.resetAuthTokens();
-      await _controller.clearCache();
+      await controller.clearCache();
       await _bridge.syncCookiesToWebView();
       if (_resolvedHomeUrl != null && widget.autoOpenQrRecord) {
-        await _controller.loadRequest(Uri.parse(_resolvedHomeUrl!));
+        await controller.loadRequest(Uri.parse(_resolvedHomeUrl!));
       } else {
-        await _controller.reload();
+        await controller.reload();
       }
     } finally {
       if (mounted) {
@@ -250,8 +265,11 @@ class _WebPlugInPortalViewState extends State<WebPlugInPortalView> {
         }
         if (!mounted || gen != _autoOpenGen || _autoClickedQrRecord) return;
 
+        final controller = _controller;
+        if (controller == null) return;
+
         try {
-          final res = await _controller.runJavaScriptReturningResult(tryClickJs);
+          final res = await controller.runJavaScriptReturningResult(tryClickJs);
           final str = res.toString().replaceAll('"', '');
           if (str == 'CLICKED' || str == 'ALREADY_OPEN') {
             _autoClickedQrRecord = true;
@@ -284,26 +302,28 @@ class _WebPlugInPortalViewState extends State<WebPlugInPortalView> {
           child: Row(
             children: [
               IconButton(
-                onPressed: _canGoBack ? () => _controller.goBack() : null,
+                onPressed:
+                    _canGoBack && _controller != null ? () => _controller!.goBack() : null,
                 icon: const Icon(Icons.arrow_back_rounded, size: 20),
                 tooltip: 'Back',
               ),
-              if (_resolvedHomeUrl != null)
+              if (_resolvedHomeUrl != null && _controller != null)
                 IconButton(
                   onPressed: () {
                     _autoOpenGen++;
                     _activeLoopGen = null;
                     _autoClickedQrRecord = true;
-                    _controller.loadRequest(Uri.parse(_resolvedHomeUrl!));
+                    _controller!.loadRequest(Uri.parse(_resolvedHomeUrl!));
                   },
                   icon: const Icon(Icons.storefront_outlined, size: 20),
                   tooltip: 'Hive Store Menu',
                 ),
               Expanded(
                 child: Text(
-                  widget.autoOpenQrRecord
-                      ? 'UTAR Official Attendance Record (Hive Store)'
-                      : 'WebPlugIn Portal',
+                  widget.headerTitle ??
+                      (widget.autoOpenQrRecord
+                          ? 'UTAR Official Attendance Record (Hive Store)'
+                          : 'WebPlugIn Portal'),
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     fontSize: 12.5,
@@ -346,9 +366,11 @@ class _WebPlugInPortalViewState extends State<WebPlugInPortalView> {
             ],
           ),
         Expanded(
-          child: _loadingUrl
-              ? const Center(child: CircularProgressIndicator())
-              : WebViewWidget(controller: _controller),
+          child: widget.disableWebViewForTest || _controller == null
+              ? const Center(child: Text('Hive Store Portal Preview'))
+              : (_loadingUrl
+                  ? const Center(child: CircularProgressIndicator())
+                  : WebViewWidget(controller: _controller!)),
         ),
       ],
     );

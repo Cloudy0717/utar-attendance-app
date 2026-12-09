@@ -15,11 +15,15 @@ class HomeShell extends StatefulWidget {
     required this.session,
     required this.onSessionUpdated,
     required this.onLoggedOut,
+    this.disableAttendanceWebViewForTest = false,
   });
 
   final UserSession session;
   final ValueChanged<UserSession> onSessionUpdated;
   final VoidCallback onLoggedOut;
+
+  @visibleForTesting
+  final bool disableAttendanceWebViewForTest;
 
   @override
   State<HomeShell> createState() => _HomeShellState();
@@ -311,7 +315,9 @@ class _HomeShellState extends State<HomeShell> {
           if (_attendanceTabOpened)
             WebPlugInPortalView(
               session: widget.session,
-              autoOpenQrRecord: true,
+              autoOpenQrRecord: false,
+              headerTitle: 'UTAR Hive Store (Attendance & Leave)',
+              disableWebViewForTest: widget.disableAttendanceWebViewForTest,
             )
           else
             const SizedBox.shrink(),

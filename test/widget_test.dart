@@ -13,6 +13,7 @@ import 'package:utar_attendance_app/screens/login_screen.dart';
 import 'package:utar_attendance_app/screens/offline_queue_screen.dart';
 import 'package:utar_attendance_app/screens/result_dialog.dart';
 import 'package:utar_attendance_app/screens/scanner_tab.dart';
+import 'package:utar_attendance_app/screens/webplugin_screen.dart';
 import 'package:utar_attendance_app/services/attendance_service.dart';
 import 'package:utar_attendance_app/services/auth_service.dart';
 import 'package:utar_attendance_app/services/location_service.dart';
@@ -535,6 +536,8 @@ void main() {
     AttendanceService.instance.resetForTest();
     AttendanceService.instance.connectivityCheckForTest =
         () async => <ConnectivityResult>[ConnectivityResult.none];
+    AttendanceService.instance.connectivityCheckForTest =
+        () async => <ConnectivityResult>[ConnectivityResult.none];
 
     addTearDown(() async {
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
@@ -585,5 +588,191 @@ void main() {
 
     expect(find.byType(OfflineQueueScreen), findsOneWidget);
     expect(find.text('Offline Resubmit Queue (1)'), findsOneWidget);
+  });
+
+  testWidgets(
+      'ScannerTab supports zoom buttons, slider, pinch gesture, reset, and hides zoom bar when stopped',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    LocationService.instance.resetForTest();
+    await LocationService.instance.ensureLoaded();
+    await LocationService.instance.selectPreset('h');
+
+    final zoomValues = <double>[];
+    var isTabActive = true;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: StatefulBuilder(
+          builder: (context, setState) => Scaffold(
+            body: Column(
+              children: [
+                TextButton(
+                  onPressed: () => setState(() => isTabActive = !isTabActive),
+                  child: const Text('Toggle Tab Active'),
+                ),
+                Expanded(
+                  child: ScannerTab(
+                    isTabActive: isTabActive,
+                    cameraPermissionOverrideForTest: true,
+                    disablePlatformScannerForTest: true,
+                    onZoomChangedForTest: zoomValues.add,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('0%'), findsOneWidget);
+    expect(find.byType(Slider), findsOneWidget);
+    expect(find.byTooltip('放大'), findsOneWidget);
+    expect(find.byTooltip('缩小'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('放大'));
+    await tester.pumpAndSettle();
+    expect(zoomValues.last, closeTo(0.1, 1e-6));
+    expect(find.text('10%'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('放大'));
+    await tester.pumpAndSettle();
+    expect(zoomValues.last, closeTo(0.2, 1e-6));
+    expect(find.text('20%'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('缩小'));
+    await tester.pumpAndSettle();
+    expect(zoomValues.last, closeTo(0.1, 1e-6));
+    expect(find.text('10%'), findsOneWidget);
+
+    tester.widget<Slider>(find.byType(Slider)).onChanged!(0.5);
+    await tester.pumpAndSettle();
+    expect(zoomValues.last, closeTo(0.5, 1e-6));
+    expect(find.text('50%'), findsOneWidget);
+
+    // Pinch-out gesture on preview increases zoom further
+    final previewRect = tester.getRect(find.byType(ClipRRect).first);
+    final p1 = await tester.startGesture(
+      previewRect.center + const Offset(-20, 0),
+    );
+    final p2 = await tester.startGesture(
+      previewRect.center + const Offset(20, 0),
+    );
+    await p1.moveBy(const Offset(-40, 0));
+    await p2.moveBy(const Offset(40, 0));
+    await tester.pump();
+    await p1.up();
+    await p2.up();
+    await tester.pumpAndSettle();
+    expect(zoomValues.last, greaterThan(0.5));
+
+    // Reset pill brings zoom back to 0%
+    await tester.tap(find.byTooltip('重置缩放'));
+    await tester.pumpAndSettle();
+    expect(zoomValues.last, closeTo(0.0, 1e-6));
+    expect(find.text('0%'), findsOneWidget);
+
+    // Switching away when zoomed resets zoom to 0.0 and hides zoom bar
+    await tester.tap(find.byTooltip('放大'));
+    await tester.pumpAndSettle();
+    expect(zoomValues.last, closeTo(0.1, 1e-6));
+
+    await tester.tap(find.text('Toggle Tab Active'));
+    await tester.pumpAndSettle();
+    expect(zoomValues.last, closeTo(0.0, 1e-6));
+    expect(find.byType(Slider), findsNothing);
+  });
+
+  testWidgets(
+      'HomeShell keeps Attendance tab label and disables autoOpenQrRecord so Hive Store menu stays open',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    LocationService.instance.resetForTest();
+    await LocationService.instance.ensureLoaded();
+    await LocationService.instance.selectPreset('h');
+
+    const permissionChannel = MethodChannel(
+      'flutter.baseflow.com/permissions/methods',
+    );
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(permissionChannel, (call) async {
+      if (call.method == 'checkPermissionStatus') return 0;
+      if (call.method == 'requestPermissions') return <int, int>{1: 0};
+      return null;
+    });
+    sqfliteFfiInit();
+    await tester.runAsync(() async {
+      await StorageService.instance.resetForTest();
+      StorageService.instance.setDatabaseFactoryForTest(
+        databaseFactoryFfi,
+        inMemoryDatabasePath,
+      );
+      // Warm up sqflite_ffi isolate under real async before FakeAsync pumps widgets.
+      await StorageService.instance.getHistory(userEmail: 'alice@1utar.my');
+    });
+
+    const session = UserSession(
+      sessionId: 'sess_alice',
+      email: 'alice@1utar.my',
+      firstName: 'Alice',
+      mobileRegion: '60',
+      mobileNumber: '123',
+      communityId: 78,
+      communityTitle: 'UTAR',
+      themeColor: '#1E3A5F',
+      isScanHiveBeta: true,
+      configList: <String, String>{},
+      rawUserJson: <String, dynamic>{},
+    );
+    AuthService.instance.setSessionForTest(session);
+    AttendanceService.instance.resetForTest();
+    AttendanceService.instance.connectivityCheckForTest =
+        () async => <ConnectivityResult>[ConnectivityResult.none];
+
+    addTearDown(() async {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(permissionChannel, null);
+      AuthService.instance.setSessionForTest(null);
+      AttendanceService.instance.resetForTest();
+      LocationService.instance.resetForTest();
+      await tester.runAsync(() => StorageService.instance.resetForTest());
+    });
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: HomeShell(
+          session: session,
+          onSessionUpdated: (_) {},
+          onLoggedOut: () {},
+          disableAttendanceWebViewForTest: true,
+        ),
+      ),
+    );
+    await tester.pump();
+    for (var i = 0; i < 15; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 10)),
+      );
+      await tester.pump();
+    }
+
+    expect(find.text('Attendance'), findsOneWidget);
+    await tester.tap(find.text('Attendance'));
+    await tester.pump();
+    for (var i = 0; i < 15; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 10)),
+      );
+      await tester.pump();
+    }
+
+    final portal = tester.widget<WebPlugInPortalView>(
+      find.byType(WebPlugInPortalView),
+    );
+    expect(portal.autoOpenQrRecord, isFalse);
+    expect(find.text('UTAR Hive Store (Attendance & Leave)'), findsOneWidget);
+    expect(find.text('Attendance'), findsOneWidget);
   });
 }

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
@@ -21,6 +22,7 @@ class ScannerTab extends StatefulWidget {
     this.cameraPermissionOverrideForTest,
     this.disablePlatformScannerForTest = false,
     this.onCameraStateChangedForTest,
+    this.onZoomChangedForTest,
   });
 
   /// When `true` (used by WebPlugIn FIELDTYPE '6'/'12'), pops back with the raw QR string
@@ -43,6 +45,9 @@ class ScannerTab extends StatefulWidget {
   @visibleForTesting
   final ValueChanged<bool>? onCameraStateChangedForTest;
 
+  @visibleForTesting
+  final ValueChanged<double>? onZoomChangedForTest;
+
   @override
   State<ScannerTab> createState() => _ScannerTabState();
 }
@@ -53,6 +58,8 @@ class _ScannerTabState extends State<ScannerTab> with WidgetsBindingObserver {
 
   bool _isProcessing = false;
   bool _torchOn = false;
+  double _zoomScale = 0.0;
+  double _zoomScaleAtStart = 0.0;
   late bool _cameraEnabled = widget.initialCameraEnabled;
   bool _isAppForeground = true;
   bool _cameraPermissionChecked = false;
@@ -142,8 +149,16 @@ class _ScannerTabState extends State<ScannerTab> with WidgetsBindingObserver {
       _lastShouldRun = shouldRun;
       widget.onCameraStateChangedForTest?.call(shouldRun);
     }
-    if (!shouldRun && _torchOn) {
-      setState(() => _torchOn = false);
+    if (!shouldRun && (_torchOn || _zoomScale != 0.0)) {
+      final zoomReset = _zoomScale != 0.0;
+      setState(() {
+        _torchOn = false;
+        _zoomScale = 0.0;
+        _zoomScaleAtStart = 0.0;
+      });
+      if (zoomReset) {
+        widget.onZoomChangedForTest?.call(0.0);
+      }
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
@@ -161,9 +176,13 @@ class _ScannerTabState extends State<ScannerTab> with WidgetsBindingObserver {
           if (!_scannerController.value.isRunning &&
               !_scannerController.value.isStarting) {
             await _scannerController.start();
+            if (_zoomScale != 0.0) {
+              await _scannerController.setZoomScale(_zoomScale);
+            }
           }
         } else {
           if (_scannerController.value.isRunning) {
+            await _scannerController.setZoomScale(0.0);
             await _scannerController.stop();
           }
         }
@@ -171,6 +190,23 @@ class _ScannerTabState extends State<ScannerTab> with WidgetsBindingObserver {
         // Ignore platform exceptions in headless/test environments or transient lifecycle states.
       }
     });
+  }
+
+  Future<void> _applyZoomScale(double nextScale) async {
+    final clamped = nextScale.clamp(0.0, 1.0).toDouble();
+    if (clamped == _zoomScale) return;
+    if (mounted) {
+      setState(() => _zoomScale = clamped);
+    }
+    widget.onZoomChangedForTest?.call(clamped);
+    if (!widget.disablePlatformScannerForTest &&
+        _scannerController.value.isRunning) {
+      try {
+        await _scannerController.setZoomScale(clamped);
+      } catch (_) {
+        // Ignore transient camera zoom errors while camera is switching or stopping.
+      }
+    }
   }
 
   void _toggleManualCamera() {
@@ -312,22 +348,69 @@ class _ScannerTabState extends State<ScannerTab> with WidgetsBindingObserver {
                     else if (!_hasCameraPermission)
                       _buildPermissionPlaceholder()
                     else ...[
-                      if (widget.disablePlatformScannerForTest)
-                        const ColoredBox(color: Colors.black)
-                      else
-                        MobileScanner(
-                          controller: _scannerController,
-                          onDetect: (capture) {
-                            if (!_shouldCameraRun) return;
-                            for (final barcode in capture.barcodes) {
-                              final raw = barcode.rawValue;
-                              if (raw != null && raw.trim().isNotEmpty) {
-                                _handleRawQr(raw, AttendanceSource.camera);
-                                break;
+                      LayoutBuilder(
+                        builder: (context, constraints) {
+                          return GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onScaleStart: (_) {
+                              if (!_shouldCameraRun) return;
+                              _zoomScaleAtStart = _zoomScale;
+                            },
+                            onScaleUpdate: (details) {
+                              if (!_shouldCameraRun) return;
+                              if (details.pointerCount < 2 &&
+                                  (details.scale - 1.0).abs() < 0.01) {
+                                return;
                               }
-                            }
-                          },
-                        ),
+                              if (details.scale <= 0) return;
+                              final delta =
+                                  (math.log(details.scale) / math.ln2) * 0.35;
+                              unawaited(
+                                _applyZoomScale(_zoomScaleAtStart + delta),
+                              );
+                            },
+                            onTapUp: (details) {
+                              if (!_shouldCameraRun ||
+                                  widget.disablePlatformScannerForTest ||
+                                  !_scannerController.value.isRunning) {
+                                return;
+                              }
+                              final size = constraints.biggest;
+                              if (size.width <= 0 || size.height <= 0) return;
+                              final normalized = Offset(
+                                (details.localPosition.dx / size.width)
+                                    .clamp(0.0, 1.0),
+                                (details.localPosition.dy / size.height)
+                                    .clamp(0.0, 1.0),
+                              );
+                              unawaited(
+                                _scannerController
+                                    .setFocusPoint(normalized)
+                                    .catchError((_) {}),
+                              );
+                            },
+                            child: widget.disablePlatformScannerForTest
+                                ? const ColoredBox(color: Colors.black)
+                                : MobileScanner(
+                                    controller: _scannerController,
+                                    onDetect: (capture) {
+                                      if (!_shouldCameraRun) return;
+                                      for (final barcode in capture.barcodes) {
+                                        final raw = barcode.rawValue;
+                                        if (raw != null &&
+                                            raw.trim().isNotEmpty) {
+                                          _handleRawQr(
+                                            raw,
+                                            AttendanceSource.camera,
+                                          );
+                                          break;
+                                        }
+                                      }
+                                    },
+                                  ),
+                          );
+                        },
+                      ),
                       if (!_cameraEnabled)
                         _buildCameraOffPlaceholder()
                       else if (!widget.isTabActive || !_isAppForeground)
@@ -358,8 +441,10 @@ class _ScannerTabState extends State<ScannerTab> with WidgetsBindingObserver {
                               _circleCameraAction(
                                 icon: Icons.cameraswitch_rounded,
                                 tooltip: '切换前后摄像头',
-                                onPressed: () =>
-                                    _scannerController.switchCamera(),
+                                onPressed: () async {
+                                  await _scannerController.switchCamera();
+                                  await _applyZoomScale(0.0);
+                                },
                               ),
                               const SizedBox(width: 8),
                             ],
@@ -375,6 +460,13 @@ class _ScannerTabState extends State<ScannerTab> with WidgetsBindingObserver {
                             ),
                           ],
                         ),
+                      ),
+                    if (_hasCameraPermission && _shouldCameraRun)
+                      Positioned(
+                        bottom: 10,
+                        left: 12,
+                        right: 12,
+                        child: _buildZoomControls(),
                       ),
                     if (_isProcessing)
                       Container(
@@ -540,6 +632,92 @@ class _ScannerTabState extends State<ScannerTab> with WidgetsBindingObserver {
             border: Border.all(color: const Color(0xFFFFD54F), width: 2.5),
             borderRadius: BorderRadius.circular(18),
           ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildZoomControls() {
+    final zoomPercent = '${(_zoomScale * 100).round()}%';
+    return Material(
+      color: Colors.black54,
+      borderRadius: BorderRadius.circular(20),
+      child: Container(
+        height: 38,
+        padding: const EdgeInsets.symmetric(horizontal: 6),
+        child: Row(
+          children: [
+            IconButton(
+              tooltip: '缩小',
+              color: Colors.white,
+              disabledColor: Colors.white38,
+              onPressed: _zoomScale <= 0.0
+                  ? null
+                  : () => _applyZoomScale(_zoomScale - 0.1),
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+              icon: const Icon(Icons.zoom_out_rounded, size: 19),
+            ),
+            Expanded(
+              child: SliderTheme(
+                data: SliderTheme.of(context).copyWith(
+                  trackHeight: 3,
+                  thumbShape: const RoundSliderThumbShape(
+                    enabledThumbRadius: 7,
+                  ),
+                  overlayShape: const RoundSliderOverlayShape(
+                    overlayRadius: 13,
+                  ),
+                  activeTrackColor: const Color(0xFFFFD54F),
+                  inactiveTrackColor: Colors.white30,
+                  thumbColor: const Color(0xFFFFD54F),
+                ),
+                child: Slider(
+                  value: _zoomScale,
+                  min: 0.0,
+                  max: 1.0,
+                  onChanged: (v) => _applyZoomScale(v),
+                ),
+              ),
+            ),
+            IconButton(
+              tooltip: '放大',
+              color: Colors.white,
+              disabledColor: Colors.white38,
+              onPressed: _zoomScale >= 1.0
+                  ? null
+                  : () => _applyZoomScale(_zoomScale + 0.1),
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+              icon: const Icon(Icons.zoom_in_rounded, size: 19),
+            ),
+            Tooltip(
+              message: '重置缩放',
+              child: InkWell(
+                onTap: _zoomScale == 0.0 ? null : () => _applyZoomScale(0.0),
+                borderRadius: BorderRadius.circular(12),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 7,
+                    vertical: 3,
+                  ),
+                  decoration: BoxDecoration(
+                    color: Colors.white12,
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Text(
+                    zoomPercent,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                      fontFeatures: [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
         ),
       ),
     );
