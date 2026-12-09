@@ -6,9 +6,10 @@ import '../services/attendance_service.dart';
 import '../services/auth_service.dart';
 import '../services/qr_parser.dart';
 import '../services/storage_service.dart';
+import 'offline_queue_screen.dart';
 import 'result_dialog.dart';
 
-enum _HistoryFilter { all, success }
+enum _HistoryFilter { all, success, offlineOnly }
 
 class HistoryTab extends StatefulWidget {
   const HistoryTab({super.key, this.initialReceipts});
@@ -22,6 +23,9 @@ class HistoryTab extends StatefulWidget {
 
 class _HistoryTabState extends State<HistoryTab> {
   List<AttendanceReceipt> _all = const [];
+  int _legacyUnownedCount = 0;
+  bool _legacyBannerDismissed = false;
+  bool _importingLegacy = false;
   bool _loading = true;
   _HistoryFilter _filter = _HistoryFilter.all;
   bool _filterHtmlTags = true;
@@ -51,17 +55,43 @@ class _HistoryTabState extends State<HistoryTab> {
     final rows = email.isEmpty
         ? const <AttendanceReceipt>[]
         : await StorageService.instance.getHistory(userEmail: email);
+    final legacyCount = email.isEmpty
+        ? 0
+        : await StorageService.instance.countLegacyUnownedHistory();
     if (!mounted) return;
     setState(() {
       _all = rows;
+      _legacyUnownedCount = legacyCount;
       _loading = false;
     });
+  }
+
+  Future<void> _importLegacyHistory() async {
+    if (_importingLegacy) return;
+    final email = AuthService.instance.currentSession?.email.trim() ?? '';
+    if (email.isEmpty) return;
+    setState(() => _importingLegacy = true);
+    try {
+      final count = await StorageService.instance.claimLegacyHistory(email);
+      await _reload();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(content: Text('已导入 $count 条旧版升级前打卡记录')),
+        );
+    } finally {
+      if (mounted) setState(() => _importingLegacy = false);
+    }
   }
 
   List<AttendanceReceipt> get _filtered {
     final q = _search.trim().toLowerCase();
     return _all.where((r) {
       if (_filter == _HistoryFilter.success && !r.isSuccess) return false;
+      if (_filter == _HistoryFilter.offlineOnly && !r.wasOfflineSubmission) {
+        return false;
+      }
       if (q.isEmpty) return true;
       final hay = [
         r.title,
@@ -109,6 +139,12 @@ class _HistoryTabState extends State<HistoryTab> {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final items = _filtered;
+    final pendingOffline = widget.initialReceipts == null
+        ? AttendanceService.instance.pendingCount
+        : 0;
+    final showLegacyBanner = widget.initialReceipts == null &&
+        _legacyUnownedCount > 0 &&
+        !_legacyBannerDismissed;
 
     return Column(
       children: [
@@ -187,9 +223,99 @@ class _HistoryTabState extends State<HistoryTab> {
                       onSelected: (_) =>
                           setState(() => _filter = _HistoryFilter.success),
                     ),
+                    const SizedBox(width: 8),
+                    FilterChip(
+                      label: const Text('Offline Replayed'),
+                      selected: _filter == _HistoryFilter.offlineOnly,
+                      onSelected: (_) =>
+                          setState(() => _filter = _HistoryFilter.offlineOnly),
+                    ),
                   ],
                 ),
               ),
+              if (pendingOffline > 0) ...[
+                const SizedBox(height: 8),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: Colors.amber.shade50,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: Colors.amber.shade300),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(Icons.cloud_upload_outlined,
+                          size: 18, color: Colors.amber.shade900),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          '有 $pendingOffline 条离线打卡等待联网补交',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                            color: Colors.amber.shade900,
+                          ),
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: () {
+                          Navigator.of(context).push(
+                            MaterialPageRoute(
+                              builder: (_) => const OfflineQueueScreen(),
+                            ),
+                          );
+                        },
+                        style: TextButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                        ),
+                        child: const Text('查看队列'),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+              if (showLegacyBanner) ...[
+                const SizedBox(height: 8),
+                Container(
+                  padding: const EdgeInsets.fromLTRB(12, 10, 10, 10),
+                  decoration: BoxDecoration(
+                    color: scheme.secondaryContainer.withValues(alpha: 0.45),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: scheme.outlineVariant),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(Icons.restore_rounded, size: 18, color: scheme.primary),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          '发现 $_legacyUnownedCount 条旧版升级前的打卡记录',
+                          style: const TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: _importingLegacy
+                            ? null
+                            : () => setState(() => _legacyBannerDismissed = true),
+                        style: TextButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                        ),
+                        child: const Text('忽略'),
+                      ),
+                      FilledButton.tonal(
+                        onPressed: _importingLegacy ? null : _importLegacyHistory,
+                        style: FilledButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                        ),
+                        child: Text(_importingLegacy ? '导入中...' : '导入当前账号'),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
             ],
           ),
         ),

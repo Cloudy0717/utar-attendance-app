@@ -384,13 +384,26 @@ void main() {
     });
   });
 
-  group('AttendanceService.processQrCode vault sync and online-only enforcement', () {
+  group('AttendanceService.processQrCode vault sync, offline queue, and legacy claim', () {
     const aliceSession = UserSession(
       sessionId: 'sess_alice',
       email: 'Alice@1utar.my ',
       firstName: 'Alice',
       mobileRegion: '60',
       mobileNumber: '123456',
+      communityId: 78,
+      communityTitle: 'UTAR',
+      themeColor: '#1E3A5F',
+      isScanHiveBeta: true,
+      configList: <String, String>{},
+      rawUserJson: <String, dynamic>{},
+    );
+    const bobSession = UserSession(
+      sessionId: 'sess_bob',
+      email: 'bob@1utar.my',
+      firstName: 'Bob',
+      mobileRegion: '60',
+      mobileNumber: '654321',
       communityId: 78,
       communityTitle: 'UTAR',
       themeColor: '#1E3A5F',
@@ -423,14 +436,16 @@ void main() {
         rawQr: 'Q01:*:$b64',
         source: AttendanceSource.camera,
       );
-      expect(first.receipt.userEmail, 'alice@1utar.my');
-      expect(first.receipt.isSuccess, isTrue);
+      expect(first.isOfflineQueued, isFalse);
+      expect(first.receipt!.userEmail, 'alice@1utar.my');
+      expect(first.receipt!.isSuccess, isTrue);
 
       final second = await AttendanceService.instance.processQrCode(
         rawQr: 'Q01$b64',
         source: AttendanceSource.gallery,
       );
-      expect(second.receipt.userEmail, 'alice@1utar.my');
+      expect(second.isOfflineQueued, isFalse);
+      expect(second.receipt!.userEmail, 'alice@1utar.my');
 
       final aliceVault =
           await StorageService.instance.getQrVaultItems(userEmail: 'alice@1utar.my');
@@ -465,27 +480,24 @@ void main() {
       expect(eventItem.courseCode, 'FYP Talk');
     });
 
-    test('saves valid QR to vault before throwing on offline connectivity or Dio network failure without queuing offline', () async {
-      const plain =
+    test('queues offline per user on no internet or Dio timeout, isolates users, and replays on syncOfflineQueue', () async {
+      const alicePlain =
           'Q01:*:0:*:2:*:0:*:9005555:*:UCCD3003:-:Tutorial:-:1:-:2026-12-04 11:00:-:1.0:*:0';
-      final b64 = QrCodec.encryptPlaintext(plain);
+      final aliceB64 = QrCodec.encryptPlaintext(alicePlain);
+      const bobPlain =
+          'Q01:*:0:*:2:*:0:*:9006666:*:UCCD4004:-:Lecture:-:1:-:2026-12-04 12:00:-:1.0:*:0';
+      final bobB64 = QrCodec.encryptPlaintext(bobPlain);
 
       AttendanceService.instance.connectivityCheckForTest =
           () async => <ConnectivityResult>[ConnectivityResult.none];
 
-      await expectLater(
-        AttendanceService.instance.processQrCode(
-          rawQr: 'Q01:*:$b64',
-          source: AttendanceSource.camera,
-        ),
-        throwsA(
-          isA<AttendanceFlowException>().having(
-            (e) => e.message,
-            'message',
-            contains('No internet connection'),
-          ),
-        ),
+      final queued1 = await AttendanceService.instance.processQrCode(
+        rawQr: 'Q01:*:$aliceB64',
+        source: AttendanceSource.camera,
       );
+      expect(queued1.isOfflineQueued, isTrue);
+      expect(queued1.queuedItem?.userEmail, 'alice@1utar.my');
+      expect(AttendanceService.instance.pendingCount, 1);
 
       final vault =
           await StorageService.instance.getQrVaultItems(userEmail: 'alice@1utar.my');
@@ -493,6 +505,7 @@ void main() {
       expect(vault.first.serialId, '9005555');
       expect(vault.first.courseCode, 'UCCD3003');
 
+      // Dio timeout also queues without creating duplicate row for identical payload
       AttendanceService.instance.connectivityCheckForTest =
           () async => <ConnectivityResult>[ConnectivityResult.wifi];
       AttendanceService.instance.scanHiveGetForTest = (url) async {
@@ -502,26 +515,124 @@ void main() {
         );
       };
 
-      await expectLater(
-        AttendanceService.instance.processQrCode(
-          rawQr: 'Q01$b64',
-          source: AttendanceSource.gallery,
+      final queued2 = await AttendanceService.instance.processQrCode(
+        rawQr: 'Q01:*:$aliceB64',
+        source: AttendanceSource.gallery,
+      );
+      expect(queued2.isOfflineQueued, isTrue);
+      expect(AttendanceService.instance.pendingCount, 1);
+
+      // Queue an item for Bob -> isolated from Alice
+      AuthService.instance.setSessionForTest(bobSession);
+      AttendanceService.instance.connectivityCheckForTest =
+          () async => <ConnectivityResult>[ConnectivityResult.none];
+      final bobQueued = await AttendanceService.instance.processQrCode(
+        rawQr: 'Q01$bobB64',
+        source: AttendanceSource.camera,
+      );
+      expect(bobQueued.isOfflineQueued, isTrue);
+      expect(AttendanceService.instance.pendingCount, 1);
+
+      // Switch back to Alice and replay online -> only Alice's queue is replayed
+      AuthService.instance.setSessionForTest(aliceSession);
+      await AttendanceService.instance.refreshPendingCount();
+      expect(AttendanceService.instance.pendingCount, 1);
+
+      AttendanceService.instance.connectivityCheckForTest =
+          () async => <ConnectivityResult>[ConnectivityResult.wifi];
+      AttendanceService.instance.scanHiveGetForTest = (_) async =>
+          'Q01:*:u:*:t:*:d:*:x:*:UCCD3003:-:Tutorial:-:1:-:2026-12-04 11:00:-:1.0:*:0';
+
+      final summary = await AttendanceService.instance.syncOfflineQueue();
+      expect(summary.attempted, 1);
+      expect(summary.succeeded, 1);
+      expect(summary.failed, 0);
+      expect(AttendanceService.instance.pendingCount, 0);
+
+      final aliceHist =
+          await StorageService.instance.getHistory(userEmail: 'alice@1utar.my');
+      expect(aliceHist.length, 1);
+      expect(aliceHist.first.wasOfflineSubmission, isTrue);
+      expect(aliceHist.first.source, AttendanceSource.offlineReplay);
+
+      // Bob's queued item remains untouched
+      final bobQueue =
+          await StorageService.instance.getOfflineQueue(userEmail: 'bob@1utar.my');
+      expect(bobQueue.length, 1);
+      expect(bobQueue.first.rawQrData, 'Q01$bobB64');
+      expect(
+        await StorageService.instance.getHistory(userEmail: 'bob@1utar.my'),
+        isEmpty,
+      );
+    });
+
+    test('claimLegacyHistory and claimLegacyOfflineQueue migrate empty-email records without affecting other users', () async {
+      await StorageService.instance.insertReceipt(
+        const AttendanceReceipt(
+          userEmail: '',
+          qrType: 'Q01',
+          isSuccess: true,
+          title: 'Legacy Pre-v3 Receipt',
+          message: 'UCCD1001',
+          fields: [],
+          rawResponse: 'ok',
+          rawQrData: 'Q01old',
+          scannedAtIso: '2026-11-10T09:00:00.000',
+          source: AttendanceSource.camera,
         ),
-        throwsA(
-          isA<AttendanceFlowException>().having(
-            (e) => e.message,
-            'message',
-            contains('Network timeout'),
-          ),
+      );
+      await StorageService.instance.insertReceipt(
+        const AttendanceReceipt(
+          userEmail: 'bob@1utar.my',
+          qrType: 'Q01',
+          isSuccess: true,
+          title: 'Bob Receipt',
+          message: 'UCCD2002',
+          fields: [],
+          rawResponse: 'ok',
+          rawQrData: 'Q01bob',
+          scannedAtIso: '2026-12-01T09:00:00.000',
+          source: AttendanceSource.camera,
+        ),
+      );
+      await StorageService.instance.enqueueOffline(
+        const OfflineAttendanceItem(
+          userEmail: '',
+          kind: OfflineKind.scanHiveQr,
+          qrType: '2',
+          decryptedQrPayload: 'Q01:*:0:*:2',
+          gpsCoordinates: '0:*:0',
+          rawQrData: 'Q01oldqueue',
+          webPluginType: 0,
+          webPluginData: '',
+          createdAtIso: '2026-11-10T09:00:00.000',
+          source: AttendanceSource.camera,
         ),
       );
 
-      final db = await StorageService.instance.database;
-      final offlineRows = await db.query('offline_queue');
-      expect(offlineRows, isEmpty);
+      expect(await StorageService.instance.countLegacyUnownedHistory(), 1);
+      expect(await StorageService.instance.countLegacyUnownedOfflineQueue(), 1);
+
+      final claimedHist =
+          await StorageService.instance.claimLegacyHistory('alice@1utar.my');
+      final claimedQueue =
+          await StorageService.instance.claimLegacyOfflineQueue('alice@1utar.my');
+      expect(claimedHist, 1);
+      expect(claimedQueue, 1);
+
+      expect(await StorageService.instance.countLegacyUnownedHistory(), 0);
+      expect(await StorageService.instance.countLegacyUnownedOfflineQueue(), 0);
+
+      final aliceHist =
+          await StorageService.instance.getHistory(userEmail: 'alice@1utar.my');
+      final bobHist =
+          await StorageService.instance.getHistory(userEmail: 'bob@1utar.my');
+      expect(aliceHist.map((e) => e.title).toList(), ['Legacy Pre-v3 Receipt']);
+      expect(bobHist.map((e) => e.title).toList(), ['Bob Receipt']);
       expect(
-        await StorageService.instance.getHistory(userEmail: 'alice@1utar.my'),
-        isEmpty,
+        (await StorageService.instance.getOfflineQueue(userEmail: 'alice@1utar.my'))
+            .length,
+        1,
       );
     });
   });

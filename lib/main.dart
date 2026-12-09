@@ -4,6 +4,7 @@ import 'models/user_session.dart';
 import 'screens/home_shell.dart';
 import 'screens/login_screen.dart';
 import 'services/api_client.dart';
+import 'services/attendance_service.dart';
 import 'services/auth_service.dart';
 import 'services/location_service.dart';
 
@@ -19,20 +20,36 @@ class UtarAttendanceApp extends StatefulWidget {
   State<UtarAttendanceApp> createState() => _UtarAttendanceAppState();
 }
 
-class _UtarAttendanceAppState extends State<UtarAttendanceApp> {
+class _UtarAttendanceAppState extends State<UtarAttendanceApp>
+    with WidgetsBindingObserver {
   UserSession? _session;
   bool _initializing = true;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _bootstrap();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && _session != null) {
+      AttendanceService.instance.syncOfflineQueue();
+    }
   }
 
   Future<void> _bootstrap() async {
     await ApiClient.instance.init();
     await LocationService.instance.ensureLoaded();
     final saved = await AuthService.instance.restoreSession();
+    await AttendanceService.instance.initAutoSync();
     if (!mounted) return;
     setState(() {
       _session = saved;
@@ -60,6 +77,8 @@ class _UtarAttendanceAppState extends State<UtarAttendanceApp> {
               ? LoginScreen(
                   onLoggedIn: (session) {
                     setState(() => _session = session);
+                    AttendanceService.instance.refreshPendingCount();
+                    AttendanceService.instance.syncOfflineQueue();
                   },
                 )
               : HomeShell(
@@ -69,6 +88,7 @@ class _UtarAttendanceAppState extends State<UtarAttendanceApp> {
                   },
                   onLoggedOut: () {
                     setState(() => _session = null);
+                    AttendanceService.instance.refreshPendingCount();
                   },
                 ),
     );

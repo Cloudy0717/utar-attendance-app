@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
@@ -14,11 +16,32 @@ class ScannerTab extends StatefulWidget {
   const ScannerTab({
     super.key,
     this.returnRawQrOnly = false,
+    this.isTabActive = true,
+    this.initialCameraEnabled = true,
+    this.cameraPermissionOverrideForTest,
+    this.disablePlatformScannerForTest = false,
+    this.onCameraStateChangedForTest,
   });
 
   /// When `true` (used by WebPlugIn FIELDTYPE '6'/'12'), pops back with the raw QR string
   /// instead of directly calling HiHive `/QR`.
   final bool returnRawQrOnly;
+
+  /// Controlled by [HomeShell] so the camera automatically stops when the user
+  /// switches to another tab (e.g. Generator, History, Attendance) or pushes a route.
+  final bool isTabActive;
+
+  /// Initial state of the manual camera toggle.
+  final bool initialCameraEnabled;
+
+  @visibleForTesting
+  final bool? cameraPermissionOverrideForTest;
+
+  @visibleForTesting
+  final bool disablePlatformScannerForTest;
+
+  @visibleForTesting
+  final ValueChanged<bool>? onCameraStateChangedForTest;
 
   @override
   State<ScannerTab> createState() => _ScannerTabState();
@@ -30,24 +53,44 @@ class _ScannerTabState extends State<ScannerTab> with WidgetsBindingObserver {
 
   bool _isProcessing = false;
   bool _torchOn = false;
+  late bool _cameraEnabled = widget.initialCameraEnabled;
+  bool _isAppForeground = true;
   bool _cameraPermissionChecked = false;
   bool _hasCameraPermission = true;
+  bool _lastShouldRun = false;
+  Future<void> _cameraOpQueue = Future<void>.value();
   bool _refreshingGps = false;
   String _gpsStatusLabel = '使用设备当前真实定位 (Use current location)';
   String? _lastScannedRaw;
   DateTime? _lastScannedAt;
+
+  bool get _shouldCameraRun =>
+      _cameraEnabled &&
+      widget.isTabActive &&
+      _isAppForeground &&
+      _cameraPermissionChecked &&
+      _hasCameraPermission;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _scannerController = MobileScannerController(
+      autoStart: false,
       formats: const [BarcodeFormat.qrCode],
       detectionSpeed: DetectionSpeed.normal,
       detectionTimeoutMs: 450,
     );
     _checkPermission();
     _initLocationMode();
+  }
+
+  @override
+  void didUpdateWidget(covariant ScannerTab oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.isTabActive != widget.isTabActive) {
+      _scheduleCameraSync();
+    }
   }
 
   Future<void> _initLocationMode() async {
@@ -72,6 +115,15 @@ class _ScannerTabState extends State<ScannerTab> with WidgetsBindingObserver {
   }
 
   Future<void> _checkPermission() async {
+    if (widget.cameraPermissionOverrideForTest != null) {
+      if (!mounted) return;
+      setState(() {
+        _hasCameraPermission = widget.cameraPermissionOverrideForTest!;
+        _cameraPermissionChecked = true;
+      });
+      _scheduleCameraSync();
+      return;
+    }
     var status = await Permission.camera.status;
     if (!status.isGranted) {
       status = await Permission.camera.request();
@@ -81,12 +133,60 @@ class _ScannerTabState extends State<ScannerTab> with WidgetsBindingObserver {
       _hasCameraPermission = status.isGranted;
       _cameraPermissionChecked = true;
     });
+    _scheduleCameraSync();
+  }
+
+  void _scheduleCameraSync() {
+    final shouldRun = _shouldCameraRun;
+    if (shouldRun != _lastShouldRun) {
+      _lastShouldRun = shouldRun;
+      widget.onCameraStateChangedForTest?.call(shouldRun);
+    }
+    if (!shouldRun && _torchOn) {
+      setState(() => _torchOn = false);
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _enqueueCameraSync();
+    });
+  }
+
+  void _enqueueCameraSync() {
+    if (widget.disablePlatformScannerForTest) return;
+    _cameraOpQueue = _cameraOpQueue.then((_) async {
+      if (!mounted) return;
+      final targetRun = _shouldCameraRun;
+      try {
+        if (targetRun) {
+          if (!_scannerController.value.isRunning &&
+              !_scannerController.value.isStarting) {
+            await _scannerController.start();
+          }
+        } else {
+          if (_scannerController.value.isRunning) {
+            await _scannerController.stop();
+          }
+        }
+      } catch (_) {
+        // Ignore platform exceptions in headless/test environments or transient lifecycle states.
+      }
+    });
+  }
+
+  void _toggleManualCamera() {
+    setState(() => _cameraEnabled = !_cameraEnabled);
+    _scheduleCameraSync();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (!mounted) return;
-    if (state == AppLifecycleState.resumed) {
+    final foreground = state == AppLifecycleState.resumed;
+    if (_isAppForeground != foreground) {
+      _isAppForeground = foreground;
+      _scheduleCameraSync();
+    }
+    if (foreground) {
       _checkPermission();
     }
   }
@@ -94,7 +194,7 @@ class _ScannerTabState extends State<ScannerTab> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    _scannerController.dispose();
+    unawaited(_scannerController.dispose());
     super.dispose();
   }
 
@@ -132,7 +232,14 @@ class _ScannerTabState extends State<ScannerTab> with WidgetsBindingObserver {
         source: source,
       );
       if (!mounted) return;
-      await AttendanceResultSheet.showReceipt(context, result.receipt);
+      if (result.isOfflineQueued && result.queuedItem != null) {
+        await AttendanceResultSheet.showOfflineQueued(
+          context,
+          result.queuedItem!,
+        );
+      } else if (result.receipt != null) {
+        await AttendanceResultSheet.showReceipt(context, result.receipt!);
+      }
     } catch (e) {
       if (!mounted) return;
       _showSnack(e.toString());
@@ -204,39 +311,67 @@ class _ScannerTabState extends State<ScannerTab> with WidgetsBindingObserver {
                       const Center(child: CircularProgressIndicator())
                     else if (!_hasCameraPermission)
                       _buildPermissionPlaceholder()
-                    else
-                      MobileScanner(
-                        controller: _scannerController,
-                        onDetect: (capture) {
-                          for (final barcode in capture.barcodes) {
-                            final raw = barcode.rawValue;
-                            if (raw != null && raw.trim().isNotEmpty) {
-                              _handleRawQr(raw, AttendanceSource.camera);
-                              break;
+                    else ...[
+                      if (widget.disablePlatformScannerForTest)
+                        const ColoredBox(color: Colors.black)
+                      else
+                        MobileScanner(
+                          controller: _scannerController,
+                          onDetect: (capture) {
+                            if (!_shouldCameraRun) return;
+                            for (final barcode in capture.barcodes) {
+                              final raw = barcode.rawValue;
+                              if (raw != null && raw.trim().isNotEmpty) {
+                                _handleRawQr(raw, AttendanceSource.camera);
+                                break;
+                              }
                             }
-                          }
-                        },
-                      ),
-                    if (_hasCameraPermission) _buildViewfinderOverlay(),
+                          },
+                        ),
+                      if (!_cameraEnabled)
+                        _buildCameraOffPlaceholder()
+                      else if (!widget.isTabActive || !_isAppForeground)
+                        _buildCameraPausedPlaceholder(),
+                    ],
+                    if (_hasCameraPermission && _shouldCameraRun)
+                      _buildViewfinderOverlay(),
                     if (_hasCameraPermission)
                       Positioned(
                         top: 12,
                         right: 12,
                         child: Row(
                           children: [
+                            if (_shouldCameraRun) ...[
+                              _circleCameraAction(
+                                icon: _torchOn
+                                    ? Icons.flash_on_rounded
+                                    : Icons.flash_off_rounded,
+                                tooltip: _torchOn ? '关闭闪光灯' : '开启闪光灯',
+                                onPressed: () async {
+                                  await _scannerController.toggleTorch();
+                                  if (mounted) {
+                                    setState(() => _torchOn = !_torchOn);
+                                  }
+                                },
+                              ),
+                              const SizedBox(width: 8),
+                              _circleCameraAction(
+                                icon: Icons.cameraswitch_rounded,
+                                tooltip: '切换前后摄像头',
+                                onPressed: () =>
+                                    _scannerController.switchCamera(),
+                              ),
+                              const SizedBox(width: 8),
+                            ],
                             _circleCameraAction(
-                              icon: _torchOn
-                                  ? Icons.flash_on_rounded
-                                  : Icons.flash_off_rounded,
-                              onPressed: () async {
-                                await _scannerController.toggleTorch();
-                                if (mounted) setState(() => _torchOn = !_torchOn);
-                              },
-                            ),
-                            const SizedBox(width: 8),
-                            _circleCameraAction(
-                              icon: Icons.cameraswitch_rounded,
-                              onPressed: () => _scannerController.switchCamera(),
+                              icon: _cameraEnabled
+                                  ? Icons.videocam_rounded
+                                  : Icons.videocam_off_rounded,
+                              tooltip: _cameraEnabled ? '关闭摄像头' : '开启摄像头',
+                              backgroundColor: _cameraEnabled
+                                  ? Colors.black54
+                                  : Colors.red.shade700,
+                              onPressed: _toggleManualCamera,
                             ),
                           ],
                         ),
@@ -289,7 +424,7 @@ class _ScannerTabState extends State<ScannerTab> with WidgetsBindingObserver {
           Text(
             widget.returnRawQrOnly
                 ? 'Point at your lecturer\'s QR code or pick a screenshot.'
-                : 'Supports UTAR Q01 (Class), E01 (Event), LQR',
+                : 'Supports UTAR Q01 (Class), E01 (Event), LQR · Auto-queues when offline.',
             textAlign: TextAlign.center,
             style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
           ),
@@ -300,19 +435,19 @@ class _ScannerTabState extends State<ScannerTab> with WidgetsBindingObserver {
 
   Widget _buildPermissionPlaceholder() {
     return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(24),
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(20),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            const Icon(Icons.videocam_off_rounded, color: Colors.white70, size: 48),
-            const SizedBox(height: 12),
+            const Icon(Icons.videocam_off_rounded, color: Colors.white70, size: 44),
+            const SizedBox(height: 10),
             const Text(
               'Camera permission is needed to scan QR codes directly.\nYou can still use "Scan From Gallery" below.',
               textAlign: TextAlign.center,
               style: TextStyle(color: Colors.white70, fontSize: 13.5),
             ),
-            const SizedBox(height: 14),
+            const SizedBox(height: 12),
             OutlinedButton(
               onPressed: () async {
                 final status = await Permission.camera.request();
@@ -324,6 +459,72 @@ class _ScannerTabState extends State<ScannerTab> with WidgetsBindingObserver {
               child: const Text('Grant Camera Permission'),
             ),
           ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCameraOffPlaceholder() {
+    return ColoredBox(
+      color: Colors.black,
+      child: Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(
+                Icons.videocam_off_rounded,
+                color: Colors.white70,
+                size: 44,
+              ),
+              const SizedBox(height: 10),
+              const Text(
+                '摄像头已关闭',
+                style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 16,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 6),
+              const Text(
+                '已停止相机取景与耗电；下方仍可「从相册选图扫码」。',
+                textAlign: TextAlign.center,
+                style: TextStyle(color: Colors.white70, fontSize: 13),
+              ),
+              const SizedBox(height: 12),
+              FilledButton.tonalIcon(
+                onPressed: _toggleManualCamera,
+                icon: const Icon(Icons.videocam_rounded),
+                label: const Text('开启摄像头'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCameraPausedPlaceholder() {
+    return const ColoredBox(
+      color: Colors.black,
+      child: Center(
+        child: SingleChildScrollView(
+          padding: EdgeInsets.all(20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.pause_circle_outline_rounded,
+                  color: Colors.white54, size: 44),
+              SizedBox(height: 8),
+              Text(
+                '切离扫码页，摄像头已自动暂停',
+                textAlign: TextAlign.center,
+                style: TextStyle(color: Colors.white70, fontSize: 13),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -347,11 +548,14 @@ class _ScannerTabState extends State<ScannerTab> with WidgetsBindingObserver {
   Widget _circleCameraAction({
     required IconData icon,
     required VoidCallback onPressed,
+    String? tooltip,
+    Color backgroundColor = Colors.black54,
   }) {
     return Material(
-      color: Colors.black54,
+      color: backgroundColor,
       shape: const CircleBorder(),
       child: IconButton(
+        tooltip: tooltip,
         onPressed: onPressed,
         icon: Icon(icon, color: Colors.white, size: 22),
       ),

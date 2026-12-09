@@ -1,4 +1,6 @@
+import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
@@ -6,8 +8,12 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:utar_attendance_app/models/attendance_record.dart';
 import 'package:utar_attendance_app/models/user_session.dart';
 import 'package:utar_attendance_app/screens/history_tab.dart';
+import 'package:utar_attendance_app/screens/home_shell.dart';
 import 'package:utar_attendance_app/screens/login_screen.dart';
+import 'package:utar_attendance_app/screens/offline_queue_screen.dart';
 import 'package:utar_attendance_app/screens/result_dialog.dart';
+import 'package:utar_attendance_app/screens/scanner_tab.dart';
+import 'package:utar_attendance_app/services/attendance_service.dart';
 import 'package:utar_attendance_app/services/auth_service.dart';
 import 'package:utar_attendance_app/services/location_service.dart';
 import 'package:utar_attendance_app/services/storage_service.dart';
@@ -32,7 +38,7 @@ void main() {
     expect(find.text('Please enter your @1utar.my email'), findsOneWidget);
   });
 
-  testWidgets('AttendanceResultSheet renders structured Q01 receipt',
+  testWidgets('AttendanceResultSheet renders structured Q01 receipt & offline banner',
       (WidgetTester tester) async {
     const receipt = AttendanceReceipt(
       qrType: 'Q01',
@@ -63,6 +69,30 @@ void main() {
     expect(find.text('Live Camera'), findsNothing);
     expect(find.textContaining('Q01 · Live Camera'), findsOneWidget);
     expect(find.text('Saved for Offline Resubmit'), findsNothing);
+
+    const queued = OfflineAttendanceItem(
+      userEmail: 'alice@1utar.my',
+      kind: OfflineKind.scanHiveQr,
+      qrType: 'Q01',
+      decryptedQrPayload: 'x:*:1:*:Q01',
+      gpsCoordinates: '3.04:*:101.79',
+      rawQrData: 'Q01raw',
+      webPluginType: 0,
+      webPluginData: '',
+      createdAtIso: '2026-11-30T10:05:00.000',
+      source: AttendanceSource.gallery,
+    );
+
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: Scaffold(
+          body: AttendanceResultSheet(queuedOfflineItem: queued),
+        ),
+      ),
+    );
+
+    expect(find.text('Saved for Offline Resubmit'), findsOneWidget);
+    expect(find.text('3.04, 101.79'), findsOneWidget);
   });
 
   testWidgets('BlockLocationSelector switches between live GPS and fixed Blocks',
@@ -213,7 +243,7 @@ void main() {
     expect(find.text('Attendance Taken!\nCourse: UCCD2123'), findsOneWidget);
   });
 
-  testWidgets('HistoryTab omits Offline Replayed chip and scopes SQLite history to signed-in user',
+  testWidgets('HistoryTab includes Offline Replayed chip, scopes SQLite history to user, and imports legacy records',
       (WidgetTester tester) async {
     sqfliteFfiInit();
     await tester.runAsync(() async {
@@ -238,6 +268,21 @@ void main() {
       );
       await StorageService.instance.insertReceipt(
         const AttendanceReceipt(
+          userEmail: 'alice@1utar.my',
+          qrType: 'Q01',
+          isSuccess: true,
+          title: 'Alice Offline Receipt',
+          message: 'UCCD1002',
+          fields: [],
+          rawResponse: 'ok',
+          rawQrData: 'Q01alice_off',
+          scannedAtIso: '2026-12-04T09:03:00.000',
+          source: AttendanceSource.offlineReplay,
+          wasOfflineSubmission: true,
+        ),
+      );
+      await StorageService.instance.insertReceipt(
+        const AttendanceReceipt(
           userEmail: 'bob@1utar.my',
           qrType: 'Q01',
           isSuccess: true,
@@ -250,13 +295,28 @@ void main() {
           source: AttendanceSource.camera,
         ),
       );
+      await StorageService.instance.insertReceipt(
+        const AttendanceReceipt(
+          userEmail: '',
+          qrType: 'Q01',
+          isSuccess: true,
+          title: 'Legacy Pre-v3 Receipt',
+          message: 'UCCD0001',
+          fields: [],
+          rawResponse: 'ok',
+          rawQrData: 'Q01legacy',
+          scannedAtIso: '2026-11-10T09:00:00.000',
+          source: AttendanceSource.camera,
+        ),
+      );
     });
     addTearDown(() async {
       AuthService.instance.setSessionForTest(null);
+      AttendanceService.instance.resetForTest();
       await tester.runAsync(() => StorageService.instance.resetForTest());
     });
 
-    // When signed out (null session), HistoryTab must not leak unscoped receipts.
+    // When signed out (null session), HistoryTab must not leak unscoped or legacy receipts.
     AuthService.instance.setSessionForTest(null);
     await tester.pumpWidget(
       const MaterialApp(
@@ -265,14 +325,15 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    expect(find.text('Offline Replayed'), findsNothing);
+    expect(find.text('Offline Replayed'), findsOneWidget);
     expect(find.text('All (0)'), findsOneWidget);
     expect(find.text('Recorded Success'), findsOneWidget);
     expect(find.text('No Attendance Receipts Yet'), findsOneWidget);
     expect(find.text('Alice Receipt'), findsNothing);
     expect(find.text('Bob Receipt'), findsNothing);
+    expect(find.text('Legacy Pre-v3 Receipt'), findsNothing);
 
-    // When signed in as Alice, HistoryTab renders only Alice's receipts.
+    // When signed in as Alice, HistoryTab renders only Alice's receipts and offers legacy import.
     AuthService.instance.setSessionForTest(
       const UserSession(
         sessionId: 'sess_alice',
@@ -303,8 +364,226 @@ void main() {
       if (find.byType(CircularProgressIndicator).evaluate().isEmpty) break;
     }
 
-    expect(find.text('All (1)'), findsOneWidget);
+    expect(find.text('All (2)'), findsOneWidget);
     expect(find.text('Alice Receipt'), findsOneWidget);
+    expect(find.text('Alice Offline Receipt'), findsOneWidget);
     expect(find.text('Bob Receipt'), findsNothing);
+    expect(find.text('发现 1 条旧版升级前的打卡记录'), findsOneWidget);
+
+    // Filter by Offline Replayed
+    await tester.tap(find.widgetWithText(FilterChip, 'Offline Replayed'));
+    await tester.pumpAndSettle();
+    expect(find.text('Alice Offline Receipt'), findsOneWidget);
+    expect(find.text('Alice Receipt'), findsNothing);
+
+    // Switch back to All and import legacy pre-v3 record
+    await tester.tap(find.widgetWithText(FilterChip, 'All (2)'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('导入当前账号'));
+    for (var i = 0; i < 50; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 10)),
+      );
+      await tester.pump();
+      if (find.text('All (3)').evaluate().isNotEmpty) break;
+    }
+
+    expect(find.text('All (3)'), findsOneWidget);
+    expect(find.text('Legacy Pre-v3 Receipt'), findsOneWidget);
+    expect(find.text('Bob Receipt'), findsNothing);
+  });
+
+  testWidgets('ScannerTab manual camera toggle and tab/lifecycle switching control camera state',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    LocationService.instance.resetForTest();
+    await LocationService.instance.ensureLoaded();
+    await LocationService.instance.selectPreset('h');
+
+    final cameraStates = <bool>[];
+    var isTabActive = true;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: StatefulBuilder(
+          builder: (context, setState) => Scaffold(
+            body: Column(
+              children: [
+                TextButton(
+                  onPressed: () => setState(() => isTabActive = !isTabActive),
+                  child: const Text('Toggle Tab Active'),
+                ),
+                Expanded(
+                  child: ScannerTab(
+                    isTabActive: isTabActive,
+                    cameraPermissionOverrideForTest: true,
+                    disablePlatformScannerForTest: true,
+                    onCameraStateChangedForTest: cameraStates.add,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(cameraStates.last, isTrue);
+    expect(find.byTooltip('关闭摄像头'), findsOneWidget);
+
+    // Switching away from Scan tab (e.g. to Attendance) automatically stops camera
+    await tester.tap(find.text('Toggle Tab Active'));
+    await tester.pumpAndSettle();
+    expect(cameraStates.last, isFalse);
+    expect(find.text('切离扫码页，摄像头已自动暂停'), findsOneWidget);
+
+    // Switching back to Scan tab automatically resumes camera when manual toggle is ON
+    await tester.tap(find.text('Toggle Tab Active'));
+    await tester.pumpAndSettle();
+    expect(cameraStates.last, isTrue);
+
+    // Manual camera OFF button stops camera, keeps Gallery scan enabled, and stays OFF across tab switches
+    await tester.tap(find.byTooltip('关闭摄像头'));
+    await tester.pumpAndSettle();
+    expect(cameraStates.last, isFalse);
+    expect(find.text('摄像头已关闭'), findsOneWidget);
+
+    final galleryBtn = tester.widget<ButtonStyleButton>(
+      find.ancestor(
+        of: find.text('从相册选图扫码 (Scan From Gallery)'),
+        matching: find.byWidgetPredicate((w) => w is ButtonStyleButton),
+      ),
+    );
+    expect(galleryBtn.onPressed, isNotNull);
+
+    // Switching tab away and back keeps manual OFF state
+    await tester.tap(find.text('Toggle Tab Active'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Toggle Tab Active'));
+    await tester.pumpAndSettle();
+    expect(cameraStates.last, isFalse);
+    expect(find.text('摄像头已关闭'), findsOneWidget);
+
+    // Clicking 开启摄像头 turns camera back ON
+    await tester.tap(find.text('开启摄像头'));
+    await tester.pumpAndSettle();
+    expect(cameraStates.last, isTrue);
+
+    // App going to background pauses camera; returning to foreground resumes it
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await tester.pumpAndSettle();
+    expect(cameraStates.last, isFalse);
+
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    expect(cameraStates.last, isTrue);
+  });
+
+  testWidgets('HomeShell shows AppBar Offline Queue badge and opens OfflineQueueScreen while keeping 4 tabs',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    LocationService.instance.resetForTest();
+    await LocationService.instance.ensureLoaded();
+    const permissionChannel = MethodChannel(
+      'flutter.baseflow.com/permissions/methods',
+    );
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(permissionChannel, (call) async {
+      if (call.method == 'checkPermissionStatus') return 0;
+      if (call.method == 'requestPermissions') return <int, int>{1: 0};
+      return null;
+    });
+    sqfliteFfiInit();
+    await tester.runAsync(() async {
+      await StorageService.instance.resetForTest();
+      StorageService.instance.setDatabaseFactoryForTest(
+        databaseFactoryFfi,
+        inMemoryDatabasePath,
+      );
+      await StorageService.instance.enqueueOffline(
+        const OfflineAttendanceItem(
+          userEmail: 'alice@1utar.my',
+          kind: OfflineKind.scanHiveQr,
+          qrType: 'Q01',
+          decryptedQrPayload: 'Q01:*:0:*:2:*:0:*:9001',
+          gpsCoordinates: '0:*:0',
+          rawQrData: 'Q01:*:abc',
+          webPluginType: 0,
+          webPluginData: '',
+          createdAtIso: '2026-12-08T10:00:00.000',
+          source: AttendanceSource.camera,
+          lastError: 'No internet connection (queued automatically)',
+        ),
+      );
+    });
+
+    const session = UserSession(
+      sessionId: 'sess_alice',
+      email: 'alice@1utar.my',
+      firstName: 'Alice',
+      mobileRegion: '60',
+      mobileNumber: '123',
+      communityId: 78,
+      communityTitle: 'UTAR',
+      themeColor: '#1E3A5F',
+      isScanHiveBeta: true,
+      configList: <String, String>{},
+      rawUserJson: <String, dynamic>{},
+    );
+    AuthService.instance.setSessionForTest(session);
+    AttendanceService.instance.resetForTest();
+    AttendanceService.instance.connectivityCheckForTest =
+        () async => <ConnectivityResult>[ConnectivityResult.none];
+
+    addTearDown(() async {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(permissionChannel, null);
+      AuthService.instance.setSessionForTest(null);
+      AttendanceService.instance.resetForTest();
+      LocationService.instance.resetForTest();
+      await tester.runAsync(() => StorageService.instance.resetForTest());
+    });
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: HomeShell(
+          session: session,
+          onSessionUpdated: (_) {},
+          onLoggedOut: () {},
+        ),
+      ),
+    );
+    await tester.pump();
+    for (var i = 0; i < 40; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 10)),
+      );
+      await tester.pump();
+      if (find.text('1').evaluate().isNotEmpty) break;
+    }
+
+    expect(find.text('Scan'), findsOneWidget);
+    expect(find.text('Generator'), findsOneWidget);
+    expect(find.text('History'), findsOneWidget);
+    expect(find.text('Attendance'), findsOneWidget);
+    expect(find.byTooltip('Offline Resubmit Queue'), findsOneWidget);
+    expect(find.text('1'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('Offline Resubmit Queue'));
+    await tester.pump();
+    for (var i = 0; i < 40; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 10)),
+      );
+      await tester.pump();
+      if (find.byType(OfflineQueueScreen).evaluate().isNotEmpty &&
+          find.byType(CircularProgressIndicator).evaluate().isEmpty) {
+        break;
+      }
+    }
+
+    expect(find.byType(OfflineQueueScreen), findsOneWidget);
+    expect(find.text('Offline Resubmit Queue (1)'), findsOneWidget);
   });
 }

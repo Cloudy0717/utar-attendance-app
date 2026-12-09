@@ -12,10 +12,11 @@ Standalone, lightweight Flutter Android client focused exclusively on **UTAR att
 [All releases](https://github.com/Cloudy0717/utar-attendance-app/releases)
 
 ## Features
-- **Live Camera QR Scan & Scan From Gallery**: Supports UTAR `Q01` (Class), `E01` (Event), and `LQR` QR codes (`mobile_scanner` + `image_picker`), with genuine device GPS verification when required (`geolocator`).
+- **Live Camera QR Scan & Scan From Gallery**: Supports UTAR `Q01` (Class), `E01` (Event), and `LQR` QR codes (`mobile_scanner` + `image_picker`), with genuine device GPS verification when required (`geolocator`), manual camera on/off toggle (Gallery scan remains available when camera is off), and automatic camera stop when switching away to other tabs or backgrounding the app.
+- **QR Generator & Per-User SQLite QR Vault (`Generator`)**: Imports `Q01:*:<base64>`, `Q01<base64>`, or plaintext QR payloads, generates offset/count sequences with carousel preview and optional center logo, runs isolated cookie-free read-only `/QR` probing (`uid=""`, `token=""`), stores per-account QR vaults in SQLite, and supports double-confirmed check-in handoff.
 - **Fixed Campus Block Location Switcher**: One-tap switching between live device GPS (`实时定位`) and fixed UTAR Kampar Block coordinates (`H`, `D`, `L`, `N`) directly on the scanner tab, plus custom Block presets with one-tap current GPS fill (`当前`).
-- **Weak-Network Offline Queue & Auto-Resubmit**: Automatically queues scans in SQLite when offline or timed out and replays them (`networkMode = 1`) once connectivity returns or via manual **Sync Now**.
-- **Local Attendance Receipts (`History`)**: Permanently stores decoded attendance receipts locally with search, filter chips (`All` / `Recorded Success` / `Offline Replayed`), and an inline **过滤 HTML / 原始 HTML** toggle to inspect clean or raw server responses.
+- **Per-User Weak-Network Offline Queue & Auto-Resubmit**: Automatically queues scans per account in SQLite when offline or timed out, replays them (`networkMode = 1`) once connectivity returns, and exposes the queue & manual **Sync Now** via the AppBar badge button.
+- **Local Attendance Receipts (`History`)**: Permanently stores per-account decoded attendance receipts locally with search, filter chips (`All` / `Recorded Success` / `Offline Replayed`), an inline **过滤 HTML / 原始 HTML** toggle, and one-tap import for legacy pre-v3 unowned receipts.
 - **Direct Official Record (`Attendance`)**: Embeds HiHive Store (`HiveStoreURL`) with the full `ReactNativeWebView` JS bridge, safe token/cookie refresh sync, and auto-opens **QR Class Attendance Record**.
 - **Account Login & Password Setup**: Official `/preLogin/login` (`PBEWithMD5AndDES`), `/preLogin/forgotPassword` email setup/reset, `/postLogin/getUserProfile`, and UTAR `@1utar.my` community binding verification (`/postLogin/onboardViaEmail`).
 

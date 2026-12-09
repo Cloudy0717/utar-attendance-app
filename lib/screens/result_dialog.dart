@@ -9,11 +9,13 @@ import 'webplugin_screen.dart';
 class AttendanceResultSheet extends StatefulWidget {
   const AttendanceResultSheet({
     super.key,
-    required this.receipt,
+    this.receipt,
+    this.queuedOfflineItem,
     this.initialFilterHtml = true,
   });
 
-  final AttendanceReceipt receipt;
+  final AttendanceReceipt? receipt;
+  final OfflineAttendanceItem? queuedOfflineItem;
   final bool initialFilterHtml;
 
   static Future<void> showReceipt(
@@ -35,6 +37,21 @@ class AttendanceResultSheet extends StatefulWidget {
     );
   }
 
+  static Future<void> showOfflineQueued(
+    BuildContext context,
+    OfflineAttendanceItem item,
+  ) {
+    return showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (_) => AttendanceResultSheet(queuedOfflineItem: item),
+    );
+  }
+
   @override
   State<AttendanceResultSheet> createState() => _AttendanceResultSheetState();
 }
@@ -44,7 +61,77 @@ class _AttendanceResultSheetState extends State<AttendanceResultSheet> {
 
   @override
   Widget build(BuildContext context) {
-    return _buildReceiptSheet(context, widget.receipt);
+    final offline = widget.queuedOfflineItem;
+    if (offline != null) {
+      return _buildOfflineSheet(context, offline);
+    }
+    return _buildReceiptSheet(context, widget.receipt!);
+  }
+
+  Widget _buildOfflineSheet(BuildContext context, OfflineAttendanceItem item) {
+    final scheme = Theme.of(context).colorScheme;
+    final formattedTime = _formatIso(item.createdAtIso);
+    final hasGps = item.gpsCoordinates != '0:*:0' && item.gpsCoordinates.isNotEmpty;
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 16, 20, 28),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _grabber(scheme),
+          const SizedBox(height: 16),
+          Row(
+            children: [
+              CircleAvatar(
+                radius: 24,
+                backgroundColor: Colors.amber.shade100,
+                child: Icon(Icons.cloud_off_rounded, color: Colors.amber.shade900),
+              ),
+              const SizedBox(width: 14),
+              const Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Saved for Offline Resubmit',
+                      style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+                    ),
+                    SizedBox(height: 2),
+                    Text(
+                      '已离线缓存，恢复网络后将自动补交打卡',
+                      style: TextStyle(fontSize: 13, color: Colors.black54),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 16),
+          Card(
+            color: Colors.amber.shade50,
+            elevation: 0,
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                children: [
+                  _kvRow('QR Type', item.qrType),
+                  _kvRow('Captured At', formattedTime),
+                  _kvRow('Source', _sourceLabel(item.source)),
+                  _kvRow('GPS Snapshot', hasGps ? item.gpsCoordinates.replaceAll(':*:', ', ') : 'Not required'),
+                  if (item.lastError.isNotEmpty) _kvRow('Status', item.lastError),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 18),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('Done'),
+          ),
+        ],
+      ),
+    );
   }
 
   Widget _buildReceiptSheet(BuildContext context, AttendanceReceipt r) {

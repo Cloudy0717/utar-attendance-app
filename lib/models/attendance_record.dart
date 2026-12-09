@@ -106,6 +106,7 @@ class AttendanceReceipt {
 class OfflineAttendanceItem {
   const OfflineAttendanceItem({
     this.id,
+    this.userEmail = '',
     required this.kind,
     required this.qrType,
     required this.decryptedQrPayload,
@@ -120,6 +121,7 @@ class OfflineAttendanceItem {
   });
 
   final int? id;
+  final String userEmail;
   final OfflineKind kind;
   final String qrType;
   final String decryptedQrPayload;
@@ -134,6 +136,7 @@ class OfflineAttendanceItem {
 
   Map<String, dynamic> toDbMap() => <String, dynamic>{
         if (id != null) 'id': id,
+        'user_email': userEmail.trim().toLowerCase(),
         'kind': kind.name,
         'qr_type': qrType,
         'decrypted_qr': decryptedQrPayload,
@@ -152,6 +155,7 @@ class OfflineAttendanceItem {
     final srcName = (map['source'] as String?) ?? AttendanceSource.camera.name;
     return OfflineAttendanceItem(
       id: (map['id'] as num?)?.toInt(),
+      userEmail: (map['user_email'] as String?) ?? '',
       kind: OfflineKind.values.firstWhere(
         (e) => e.name == kindName,
         orElse: () => OfflineKind.scanHiveQr,

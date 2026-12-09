@@ -859,7 +859,11 @@ class _GeneratorTabState extends State<GeneratorTab> {
       if (mounted) setState(() => _submittingAttendance = false);
     }
     if (result != null && mounted) {
-      await AttendanceResultSheet.showReceipt(context, result.receipt);
+      if (result.isOfflineQueued && result.queuedItem != null) {
+        await AttendanceResultSheet.showOfflineQueued(context, result.queuedItem!);
+      } else if (result.receipt != null) {
+        await AttendanceResultSheet.showReceipt(context, result.receipt!);
+      }
     }
   }
 

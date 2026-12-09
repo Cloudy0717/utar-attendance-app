@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
 
 import '../models/user_session.dart';
+import '../services/attendance_service.dart';
 import '../services/auth_service.dart';
 import 'generator_tab.dart';
 import 'history_tab.dart';
+import 'offline_queue_screen.dart';
 import 'scanner_tab.dart';
 import 'webplugin_screen.dart';
 
@@ -26,12 +28,55 @@ class HomeShell extends StatefulWidget {
 class _HomeShellState extends State<HomeShell> {
   int _tabIndex = 0;
   bool _attendanceTabOpened = false;
+  int _pushedRouteCount = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    AttendanceService.instance.addListener(_onServiceChanged);
+    AttendanceService.instance.refreshPendingCount();
+    AttendanceService.instance.syncOfflineQueue();
+  }
+
+  @override
+  void didUpdateWidget(covariant HomeShell oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.session.email != widget.session.email) {
+      AttendanceService.instance.refreshPendingCount();
+      AttendanceService.instance.syncOfflineQueue();
+    }
+  }
+
+  @override
+  void dispose() {
+    AttendanceService.instance.removeListener(_onServiceChanged);
+    super.dispose();
+  }
+
+  void _onServiceChanged() {
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _pushRoute(WidgetBuilder builder) async {
+    setState(() => _pushedRouteCount++);
+    try {
+      await Navigator.of(context).push(MaterialPageRoute(builder: builder));
+    } finally {
+      if (mounted) {
+        setState(() => _pushedRouteCount = (_pushedRouteCount - 1).clamp(0, 999));
+      }
+    }
+  }
+
+  Future<void> _openOfflineQueue() async {
+    await _pushRoute(
+      (_) => OfflineQueueScreen(userEmail: widget.session.email),
+    );
+  }
 
   Future<void> _openWebPluginPortal() async {
-    await Navigator.of(context).push(
-      MaterialPageRoute(
-        builder: (_) => WebPlugInScreen(session: widget.session),
-      ),
+    await _pushRoute(
+      (_) => WebPlugInScreen(session: widget.session),
     );
   }
 
@@ -157,7 +202,9 @@ class _HomeShellState extends State<HomeShell> {
 
   @override
   Widget build(BuildContext context) {
+    final pendingCount = AttendanceService.instance.pendingCount;
     final modeLabel = widget.session.isScanHiveBeta ? 'ScanHive' : 'WebPlugIn';
+    final isScannerActive = _tabIndex == 0 && _pushedRouteCount == 0;
 
     return Scaffold(
       appBar: AppBar(
@@ -180,13 +227,28 @@ class _HomeShellState extends State<HomeShell> {
         ),
         actions: [
           IconButton(
+            onPressed: _openOfflineQueue,
+            tooltip: 'Offline Resubmit Queue',
+            icon: Badge.count(
+              count: pendingCount,
+              isLabelVisible: pendingCount > 0,
+              child: Icon(
+                pendingCount > 0
+                    ? Icons.cloud_upload_rounded
+                    : Icons.cloud_upload_outlined,
+              ),
+            ),
+          ),
+          IconButton(
             onPressed: _openWebPluginPortal,
             icon: const Icon(Icons.language_rounded),
             tooltip: 'WebPlugIn Attendance Portal',
           ),
           PopupMenuButton<String>(
             onSelected: (value) {
-              if (value == 'bind_utar') {
+              if (value == 'offline_queue') {
+                _openOfflineQueue();
+              } else if (value == 'bind_utar') {
                 _showBindUtarEmailDialog();
               } else if (value == 'webplugin') {
                 _openWebPluginPortal();
@@ -195,6 +257,19 @@ class _HomeShellState extends State<HomeShell> {
               }
             },
             itemBuilder: (_) => [
+              PopupMenuItem(
+                value: 'offline_queue',
+                child: ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.cloud_upload_outlined),
+                  title: Text(
+                    pendingCount > 0
+                        ? 'Offline Queue ($pendingCount)'
+                        : 'Offline Queue',
+                  ),
+                ),
+              ),
               const PopupMenuItem(
                 value: 'webplugin',
                 child: ListTile(
@@ -230,7 +305,7 @@ class _HomeShellState extends State<HomeShell> {
       body: IndexedStack(
         index: _tabIndex,
         children: [
-          const ScannerTab(),
+          ScannerTab(isTabActive: isScannerActive),
           GeneratorTab(userEmail: widget.session.email),
           const HistoryTab(),
           if (_attendanceTabOpened)

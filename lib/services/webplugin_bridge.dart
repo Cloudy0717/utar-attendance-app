@@ -11,9 +11,11 @@ import 'package:webview_flutter/webview_flutter.dart';
 import '../core/constants.dart';
 import '../models/user_session.dart';
 import 'api_client.dart';
+import 'attendance_service.dart';
 import 'crypto_service.dart';
 import 'device_service.dart';
 import 'location_service.dart';
+import 'storage_service.dart';
 
 typedef RequestQrScanCallback = Future<String?> Function({bool specialQr});
 typedef WebTitleChangedCallback = void Function(String title);
@@ -212,8 +214,20 @@ class WebPluginBridge {
           await _sendNativeCallback(id, '');
         }
       case HiHiveConstants.fieldStoreAttendance:
+        final wpType = int.tryParse(subType) ?? 0;
+        await StorageService.instance.upsertWebPluginOffline(
+          userEmail: session.email,
+          webPluginType: wpType,
+          data: data,
+        );
+        await AttendanceService.instance.refreshPendingCount();
       case HiHiveConstants.fieldClearAttendance:
-        break;
+        final wpType = int.tryParse(subType) ?? 0;
+        await StorageService.instance.clearWebPluginOffline(
+          userEmail: session.email,
+          webPluginType: wpType,
+        );
+        await AttendanceService.instance.refreshPendingCount();
       case HiHiveConstants.fieldPromptPopup:
         final parts = data.split('|');
         if (parts.length > 2) {

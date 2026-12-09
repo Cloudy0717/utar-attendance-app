@@ -58,11 +58,12 @@ class StorageService {
   Future<Database> _openDatabaseInternal() async {
     final dbPath = _testDbPath ?? p.join(await getDatabasesPath(), 'utar_attendance.db');
     final options = OpenDatabaseOptions(
-      version: 3,
+      version: 4,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE offline_queue (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_email TEXT NOT NULL DEFAULT '',
             kind TEXT NOT NULL,
             qr_type TEXT NOT NULL,
             decrypted_qr TEXT NOT NULL,
@@ -111,6 +112,11 @@ class StorageService {
           );
           await _createQrVaultTable(db);
         }
+        if (oldVersion < 4) {
+          await db.execute(
+            "ALTER TABLE offline_queue ADD COLUMN user_email TEXT NOT NULL DEFAULT ''",
+          );
+        }
       },
     );
 
@@ -148,6 +154,137 @@ class StorageService {
     ''');
   }
 
+  /// Adds an offline attendance item with per-user deduplication so accidental
+  /// re-scans of the same QR / WebPlugin payload never create duplicate queue rows.
+  Future<int> enqueueOffline(OfflineAttendanceItem item) async {
+    final db = await database;
+    final email = normalizeEmail(item.userEmail);
+    final existing = await db.query(
+      'offline_queue',
+      where:
+          'user_email = ? AND kind = ? AND raw_qr_data = ? AND webplugin_type = ? AND webplugin_data = ?',
+      whereArgs: [
+        email,
+        item.kind.name,
+        item.rawQrData,
+        item.webPluginType,
+        item.webPluginData,
+      ],
+      limit: 1,
+    );
+    if (existing.isNotEmpty) {
+      return (existing.first['id'] as num).toInt();
+    }
+    final map = item.toDbMap()..['user_email'] = email;
+    return db.insert('offline_queue', map);
+  }
+
+  /// Mirrors WebView `FIELDTYPE_STORE_ATTENDANCE_RECORD` (Type 14):
+  /// stores or replaces a per-user pending WebPlugin offline payload keyed by `webPluginType`.
+  Future<void> upsertWebPluginOffline({
+    required String userEmail,
+    required int webPluginType,
+    required String data,
+  }) async {
+    final db = await database;
+    final email = normalizeEmail(userEmail);
+    if (email.isEmpty) return;
+    await db.delete(
+      'offline_queue',
+      where: 'user_email = ? AND kind = ? AND webplugin_type = ?',
+      whereArgs: [email, OfflineKind.webPlugin.name, webPluginType],
+    );
+    await db.insert(
+      'offline_queue',
+      OfflineAttendanceItem(
+        userEmail: email,
+        kind: OfflineKind.webPlugin,
+        qrType: 'WEB_$webPluginType',
+        decryptedQrPayload: '',
+        gpsCoordinates: '0:*:0',
+        rawQrData: data,
+        webPluginType: webPluginType,
+        webPluginData: data,
+        createdAtIso: DateTime.now().toIso8601String(),
+        source: AttendanceSource.webPlugin,
+      ).toDbMap(),
+    );
+  }
+
+  /// Mirrors WebView `FIELDTYPE_CLEAR_ATTENDANCE_RECORD` (Type 15).
+  Future<void> clearWebPluginOffline({
+    required String userEmail,
+    required int webPluginType,
+  }) async {
+    final db = await database;
+    final email = normalizeEmail(userEmail);
+    if (email.isEmpty) return;
+    await db.delete(
+      'offline_queue',
+      where: 'user_email = ? AND kind = ? AND webplugin_type = ?',
+      whereArgs: [email, OfflineKind.webPlugin.name, webPluginType],
+    );
+  }
+
+  Future<List<OfflineAttendanceItem>> getOfflineQueue({String? userEmail}) async {
+    final db = await database;
+    if (userEmail == null) {
+      final rows = await db.query('offline_queue', orderBy: 'id ASC');
+      return rows.map(OfflineAttendanceItem.fromDbMap).toList();
+    }
+    final normalized = normalizeEmail(userEmail);
+    if (normalized.isEmpty) {
+      return const <OfflineAttendanceItem>[];
+    }
+    final rows = await db.query(
+      'offline_queue',
+      where: 'user_email = ?',
+      whereArgs: [normalized],
+      orderBy: 'id ASC',
+    );
+    return rows.map(OfflineAttendanceItem.fromDbMap).toList();
+  }
+
+  Future<void> removeOfflineItem(int id, {String? userEmail}) async {
+    final db = await database;
+    if (userEmail == null) {
+      await db.delete('offline_queue', where: 'id = ?', whereArgs: [id]);
+    } else {
+      await db.delete(
+        'offline_queue',
+        where: 'id = ? AND user_email = ?',
+        whereArgs: [id, normalizeEmail(userEmail)],
+      );
+    }
+  }
+
+  Future<void> markOfflineRetryFailed(int id, String errorMsg) async {
+    final db = await database;
+    await db.rawUpdate(
+      'UPDATE offline_queue SET retry_count = retry_count + 1, last_error = ? WHERE id = ?',
+      [errorMsg, id],
+    );
+  }
+
+  Future<int> countLegacyUnownedOfflineQueue() async {
+    final db = await database;
+    final rows = await db.rawQuery(
+      "SELECT COUNT(*) AS cnt FROM offline_queue WHERE user_email = ''",
+    );
+    return (rows.first['cnt'] as num?)?.toInt() ?? 0;
+  }
+
+  Future<int> claimLegacyOfflineQueue(String userEmail) async {
+    final normalized = normalizeEmail(userEmail);
+    if (normalized.isEmpty) return 0;
+    final db = await database;
+    return db.update(
+      'offline_queue',
+      <String, dynamic>{'user_email': normalized},
+      where: "user_email = ''",
+    );
+  }
+
   Future<int> insertReceipt(AttendanceReceipt receipt) async {
     final db = await database;
     return db.insert('attendance_history', receipt.toDbMap());
@@ -183,6 +320,25 @@ class StorageService {
         whereArgs: [normalizeEmail(userEmail)],
       );
     }
+  }
+
+  Future<int> countLegacyUnownedHistory() async {
+    final db = await database;
+    final rows = await db.rawQuery(
+      "SELECT COUNT(*) AS cnt FROM attendance_history WHERE user_email = ''",
+    );
+    return (rows.first['cnt'] as num?)?.toInt() ?? 0;
+  }
+
+  Future<int> claimLegacyHistory(String userEmail) async {
+    final normalized = normalizeEmail(userEmail);
+    if (normalized.isEmpty) return 0;
+    final db = await database;
+    return db.update(
+      'attendance_history',
+      <String, dynamic>{'user_email': normalized},
+      where: "user_email = ''",
+    );
   }
 
   Future<int> upsertQrVaultItem(QrVaultItem item) async {
