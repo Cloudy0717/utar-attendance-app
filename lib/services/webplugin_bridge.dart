@@ -20,26 +20,38 @@ import 'storage_service.dart';
 typedef RequestQrScanCallback = Future<String?> Function({bool specialQr});
 typedef WebTitleChangedCallback = void Function(String title);
 typedef WebPromptCallback = void Function(String title, String message, String buttonLabel);
+typedef RunJavaScriptCallback = Future<void> Function(String javaScript);
+typedef CurrentUrlCallback = Future<String?> Function();
 
 /// Handles `window.ReactNativeWebView.postMessage` requests from HiHive
 /// `/plugins/WebPlugIn` and `/hi-hive/AppStore` (Hive Store) pages,
 /// invoking `nativeCallback(id, value)` in JavaScript.
 class WebPluginBridge {
   WebPluginBridge({
-    required this.controller,
+    this.controller,
     required this.session,
     required this.onRequestQrScan,
     this.onTitleChanged,
     this.onGoBack,
+    this.onBackConfigured,
     this.onPromptPopup,
+    this.runJavaScriptOverride,
+    this.currentUrlOverride,
   });
 
-  final WebViewController controller;
+  final WebViewController? controller;
   final UserSession session;
   final RequestQrScanCallback onRequestQrScan;
   final WebTitleChangedCallback? onTitleChanged;
   final VoidCallback? onGoBack;
+  final ValueChanged<String>? onBackConfigured;
   final WebPromptCallback? onPromptPopup;
+
+  @visibleForTesting
+  final RunJavaScriptCallback? runJavaScriptOverride;
+
+  @visibleForTesting
+  final CurrentUrlCallback? currentUrlOverride;
 
   String _lastHashUtc = '';
   String _lastToken = '';
@@ -238,6 +250,10 @@ class WebPluginBridge {
       case HiHiveConstants.fieldWebTitle:
         onTitleChanged?.call(data);
       case HiHiveConstants.fieldWebGoBack:
+        // FIELDTYPE_WEB_GOBACK ('25') configures the portal back button / JS handler
+        // (e.g. QRAttendanceReport.html?FromHiveStore sends {"id":"25","data":"goBack"}
+        // on page init); it must NOT trigger an immediate goBack navigation.
+        onBackConfigured?.call(data);
       case HiHiveConstants.fieldCloseWebviewScreen:
       case HiHiveConstants.fieldCloseTransparentWebview:
       case HiHiveConstants.fieldNavigateToHomeTab:
@@ -361,7 +377,7 @@ class WebPluginBridge {
       case HiHiveConstants.fieldWebToken:
         if (_encodedWebToken.isEmpty) {
           await _ensureSessionToken();
-          final currentUrl = await controller.currentUrl() ?? '';
+          final currentUrl = await _getCurrentUrl() ?? '';
           final webAppData = await CryptoService.generateWebviewAppToken(
             param1: subType.isNotEmpty ? subType : _lastToken,
             param2: Uri.encodeComponent(currentUrl),
@@ -374,6 +390,13 @@ class WebPluginBridge {
       default:
         break;
     }
+  }
+
+  Future<String?> _getCurrentUrl() async {
+    if (currentUrlOverride != null) {
+      return currentUrlOverride!();
+    }
+    return controller?.currentUrl();
   }
 
   /// Mirrors HiHive `qt` (`WEB_APP_TOKEN` '103') flow:
@@ -391,7 +414,7 @@ class WebPluginBridge {
     try {
       await _ensureSessionToken(forceRefresh: true);
       final keySeed = secretParam.isNotEmpty ? secretParam : _lastToken;
-      final currentUrl = await controller.currentUrl() ?? '';
+      final currentUrl = await _getCurrentUrl() ?? '';
       final encodedCurrentUrl = Uri.encodeComponent(currentUrl);
       final webAppData = await CryptoService.generateWebviewAppToken(
         param1: keySeed,
@@ -402,7 +425,7 @@ class WebPluginBridge {
       _encodedWebToken = Uri.encodeComponent(webAppData);
 
       final authUrl =
-          '${HiHiveConstants.webPlugInBaseUrl}?uid=${session.email}&type=auth&data=$_encodedWebToken';
+          '${HiHiveConstants.webPlugInBaseUrl}?uid=${Uri.encodeQueryComponent(session.email)}&type=auth&data=$_encodedWebToken';
 
       try {
         final resp = await ApiClient.instance.getWebPlugin(authUrl);
@@ -483,6 +506,10 @@ class WebPluginBridge {
     final argExpr = unquotedValue ? value : jsonEncode(value);
     final js =
         'if (typeof nativeCallback === "function") { nativeCallback(${jsonEncode(id)}, $argExpr); }';
-    await controller.runJavaScript(js);
+    if (runJavaScriptOverride != null) {
+      await runJavaScriptOverride!(js);
+      return;
+    }
+    await controller?.runJavaScript(js);
   }
 }

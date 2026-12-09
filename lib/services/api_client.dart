@@ -147,6 +147,21 @@ class ApiClient {
   /// Exports cookies stored for hi-hive.com to pass into `WebViewCookieManager`.
   Future<List<Cookie>> getHiHiveCookies() async {
     final jar = await cookieJar;
-    return jar.loadForRequest(Uri.parse('https://www.hi-hive.com/'));
+    final seen = <String>{};
+    final result = <Cookie>[];
+    for (final uri in [
+      Uri.parse('https://www.hi-hive.com/'),
+      Uri.parse('https://www.hi-hive.com/plugins/WebPlugIn'),
+      Uri.parse('https://www.hi-hive.com/plugins/MobileLeaveApplication'),
+      Uri.parse('https://www.hi-hive.com/hi-hive/AppStore/'),
+    ]) {
+      for (final c in await jar.loadForRequest(uri)) {
+        final key = '${c.name}|${c.domain ?? ''}|${c.path ?? ''}';
+        if (seen.add(key)) {
+          result.add(c);
+        }
+      }
+    }
+    return result;
   }
 }

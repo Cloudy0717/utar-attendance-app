@@ -314,6 +314,7 @@ class _HomeShellState extends State<HomeShell> {
           const HistoryTab(),
           if (_attendanceTabOpened)
             WebPlugInPortalView(
+              key: ValueKey(widget.session.sessionId),
               session: widget.session,
               autoOpenQrRecord: false,
               headerTitle: 'UTAR Hive Store (Attendance & Leave)',

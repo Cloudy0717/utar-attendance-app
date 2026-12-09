@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:webview_flutter/webview_flutter.dart';
+import 'package:webview_flutter_android/webview_flutter_android.dart';
 
 import '../core/constants.dart';
 import '../models/user_session.dart';
@@ -36,12 +38,30 @@ class WebPlugInPortalView extends StatefulWidget {
 }
 
 class _WebPlugInPortalViewState extends State<WebPlugInPortalView> {
+  static const MethodChannel _nativeChannel =
+      MethodChannel('com.utar.attendance/native');
+
+  /// Fallback guard run at `onPageFinished` if Android WebView restored a cached
+  /// Hive Store page before `initMe()` or `showService()` completed.
+  static const String _selfHealInitJs = '''
+    (function() {
+      if (typeof g_strCommunityID !== "undefined" && typeof initMe === "function") {
+        if (!g_strCommunityID || !g_strEmail || !g_strSessionID) {
+          initMe();
+        } else if (typeof showService === "function") {
+          showService();
+        }
+      }
+    })();
+  ''';
+
   WebViewController? _controller;
   late WebPluginBridge _bridge;
 
   int _progress = 0;
   bool _loadingUrl = true;
   bool _canGoBack = false;
+  String? _jsBackHandler;
   bool _autoClickedQrRecord = false;
   bool _isRefreshing = false;
   int _autoOpenGen = 0;
@@ -113,6 +133,14 @@ class _WebPlugInPortalViewState extends State<WebPlugInPortalView> {
             widget.onRequestExit?.call();
           }
         },
+        onBackConfigured: (handlerName) async {
+          _jsBackHandler =
+              handlerName.trim().isNotEmpty ? handlerName.trim() : null;
+          final back = await controller.canGoBack();
+          if (mounted) {
+            setState(() => _canGoBack = back || _jsBackHandler != null);
+          }
+        },
         onPromptPopup: (title, desc, btn) {
           if (!mounted) return;
           showDialog<void>(
@@ -143,12 +171,103 @@ class _WebPlugInPortalViewState extends State<WebPlugInPortalView> {
       );
 
       await _bridge.syncCookiesToWebView();
+      // Register `ReactNativeWebView` natively so `<script>` tags running during
+      // `<head>` parse (e.g. hi-hive-old.js `window.onload = initMe();`) never
+      // observe an undefined `window.ReactNativeWebView` on initial load or back navigation.
+      await controller.addJavaScriptChannel(
+        'ReactNativeWebView',
+        onMessageReceived: (JavaScriptMessage message) {
+          _bridge.handleJsMessage(message.message);
+        },
+      );
       await controller.addJavaScriptChannel(
         'ReactNativeWebViewBridge',
         onMessageReceived: (JavaScriptMessage message) {
           _bridge.handleJsMessage(message.message);
         },
       );
+      await controller.setOnJavaScriptAlertDialog((request) async {
+        if (!mounted) return;
+        await showDialog<void>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            content: Text(request.message),
+            actions: [
+              FilledButton(
+                onPressed: () => Navigator.of(ctx).pop(),
+                child: const Text('OK'),
+              ),
+            ],
+          ),
+        );
+      });
+      await controller.setOnJavaScriptConfirmDialog((request) async {
+        if (!mounted) return false;
+        final res = await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            content: Text(request.message),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(false),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.of(ctx).pop(true),
+                child: const Text('Confirm'),
+              ),
+            ],
+          ),
+        );
+        return res ?? false;
+      });
+      await controller.setOnJavaScriptTextInputDialog((request) async {
+        if (!mounted) return '';
+        final textCtrl = TextEditingController(text: request.defaultText ?? '');
+        final res = await showDialog<String>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(request.message),
+                const SizedBox(height: 12),
+                TextField(controller: textCtrl, autofocus: true),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(''),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.of(ctx).pop(textCtrl.text),
+                child: const Text('OK'),
+              ),
+            ],
+          ),
+        );
+        textCtrl.dispose();
+        return res ?? '';
+      });
+      final platformController = controller.platform;
+      if (platformController is AndroidWebViewController) {
+        await platformController.setOnShowFileSelector((params) async {
+          try {
+            final picked = await _nativeChannel.invokeListMethod<String>(
+              'pickWebFiles',
+              <String, dynamic>{
+                'acceptTypes': params.acceptTypes,
+                'allowMultiple': params.mode == FileSelectorMode.openMultiple,
+              },
+            );
+            return picked ?? const <String>[];
+          } catch (_) {
+            return const <String>[];
+          }
+        });
+      }
       await controller.setNavigationDelegate(
         NavigationDelegate(
           onProgress: (p) {
@@ -158,12 +277,16 @@ class _WebPlugInPortalViewState extends State<WebPlugInPortalView> {
             }
           },
           onPageStarted: (_) async {
+            _jsBackHandler = null;
             await controller.runJavaScript(WebPluginBridge.jsShim);
           },
           onPageFinished: (_) async {
             await controller.runJavaScript(WebPluginBridge.jsShim);
+            await controller.runJavaScript(_selfHealInitJs);
             final back = await controller.canGoBack();
-            if (mounted) setState(() => _canGoBack = back);
+            if (mounted) {
+              setState(() => _canGoBack = back || _jsBackHandler != null);
+            }
             if (widget.autoOpenQrRecord && !_autoClickedQrRecord) {
               _scheduleAutoOpenQrRecord(_autoOpenGen);
             }
@@ -302,8 +425,24 @@ class _WebPlugInPortalViewState extends State<WebPlugInPortalView> {
           child: Row(
             children: [
               IconButton(
-                onPressed:
-                    _canGoBack && _controller != null ? () => _controller!.goBack() : null,
+                onPressed: _canGoBack && _controller != null
+                    ? () async {
+                        final ctrl = _controller!;
+                        if (await ctrl.canGoBack()) {
+                          await ctrl.goBack();
+                          final stillBack = await ctrl.canGoBack();
+                          if (mounted) {
+                            setState(() => _canGoBack = stillBack);
+                          }
+                        } else if (_jsBackHandler != null &&
+                            RegExp(r'^[A-Za-z_$][A-Za-z0-9_$]*$')
+                                .hasMatch(_jsBackHandler!)) {
+                          await ctrl.runJavaScript(
+                            'if (typeof $_jsBackHandler === "function") { $_jsBackHandler(); }',
+                          );
+                        }
+                      }
+                    : null,
                 icon: const Icon(Icons.arrow_back_rounded, size: 20),
                 tooltip: 'Back',
               ),

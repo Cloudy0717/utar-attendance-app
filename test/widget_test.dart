@@ -18,6 +18,7 @@ import 'package:utar_attendance_app/services/attendance_service.dart';
 import 'package:utar_attendance_app/services/auth_service.dart';
 import 'package:utar_attendance_app/services/location_service.dart';
 import 'package:utar_attendance_app/services/storage_service.dart';
+import 'package:utar_attendance_app/services/webplugin_bridge.dart';
 import 'package:utar_attendance_app/widgets/block_location_selector.dart';
 
 void main() {
@@ -774,5 +775,65 @@ void main() {
     expect(portal.autoOpenQrRecord, isFalse);
     expect(find.text('UTAR Hive Store (Attendance & Leave)'), findsOneWidget);
     expect(find.text('Attendance'), findsOneWidget);
+  });
+
+  test('WebPluginBridge ignores navigation on id 25 goBack config and supplies UTAR profile',
+      () async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+
+    const session = UserSession(
+      sessionId: 'sess_1',
+      email: 'tucksonquah@1utar.my',
+      firstName: 'Tuck Son',
+      mobileRegion: '60',
+      mobileNumber: '123456789',
+      communityId: 78,
+      communityTitle: 'UTAR',
+      themeColor: '#1E3A5F',
+      isScanHiveBeta: true,
+      configList: <String, String>{},
+      rawUserJson: <String, dynamic>{},
+    );
+
+    final executedJs = <String>[];
+    var goBackCount = 0;
+    final configuredHandlers = <String>[];
+
+    final bridge = WebPluginBridge(
+      session: session,
+      onRequestQrScan: ({bool specialQr = false}) async => null,
+      onGoBack: () => goBackCount++,
+      onBackConfigured: configuredHandlers.add,
+      runJavaScriptOverride: (js) async => executedJs.add(js),
+    );
+
+    // QRAttendanceReport.html?FromHiveStore sends id "25" with "goBack" on init;
+    // it must configure the back action without navigating back immediately.
+    await bridge.handleJsMessage('{"id": "25", "data": "goBack"}');
+    expect(goBackCount, 0);
+    expect(configuredHandlers, ['goBack']);
+
+    // Explicit close/back commands must still trigger onGoBack.
+    await bridge.handleJsMessage('53');
+    await bridge.handleJsMessage('999');
+    expect(goBackCount, 2);
+
+    // Profile requests supply email, session, and UTAR communityId 78.
+    await bridge.handleJsMessage('1');
+    await bridge.handleJsMessage('2');
+    await bridge.handleJsMessage('5');
+    await bridge.handleJsMessage('20');
+    await bridge.handleJsMessage('23');
+
+    expect(
+      executedJs,
+      containsAll(<String>[
+        'if (typeof nativeCallback === "function") { nativeCallback("1", "Tuck Son"); }',
+        'if (typeof nativeCallback === "function") { nativeCallback("2", "tucksonquah@1utar.my"); }',
+        'if (typeof nativeCallback === "function") { nativeCallback("5", "sess_1"); }',
+        'if (typeof nativeCallback === "function") { nativeCallback("20", "2.1.3"); }',
+        'if (typeof nativeCallback === "function") { nativeCallback("23", "78"); }',
+      ]),
+    );
   });
 }
